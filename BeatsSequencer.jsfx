@@ -1,0 +1,672 @@
+desc:BeatsSequencer - 16-pattern step sequencer and controller for Korg volca beats
+//author: PupDiogenes
+//tags: MIDI sequencer drum volca
+//
+// Sends MIDI notes and CCs to a Korg volca beats (MIDI Implementation Chart v1.00, 2013-06-10).
+// Volca setup: global parameter "MIDI RX ShortMessage" must be ON, and the Volca's MIDI channel
+// must match "MIDI Out Channel" below.
+//
+// Parts / notes: KICK 36, SNARE 38, LO TOM 43, HI TOM 50, CL HAT 42, OP HAT 46,
+//                CLAP 39, CLAVES 75, AGOGO 67, CRASH 49
+// CC 40-49  PART LEVEL (kick, snare, lo tom, hi tom, cl hat, op hat, clap, claves, agogo, crash)
+// CC 50-53  PCM SPEED (clap, claves, agogo, crash)
+// CC 54 STUTTER TIME, 55 STUTTER DEPTH, 56 TOM DECAY, 57 CL HAT DECAY, 58 OP HAT DECAY, 59 HAT GRAIN
+//
+// Mouse:
+//   Step pad     click = on/off, drag up/down = velocity, wheel = velocity, right-click = clear
+//   Knob         drag (shift = fine), wheel, right-click = clear that knob's motion in this pattern
+//   Readouts     drag up/down or wheel
+// With SEQ PARAMS on: knob moves while playing are recorded into the current step(s) of the
+// pattern; knob moves while stopped set the pattern's start value. Each pattern's parameters
+// return to their start values when the pattern loops to step 1.
+
+slider1:10<1,16,1>MIDI Out Channel
+slider2:84<0,112,1>Pattern Switch Base Note
+slider3:0<0,16,1{Omni,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}>Pattern Switch Channel
+slider4:1<1,16,1>Pattern
+slider5:1<0,1,1{Off,On}>Sequence All Parameters
+slider6:1<0,1,1{Off,On}>Velocity To Part Level
+slider7:100<1,127,1>New Step Velocity
+
+in_pin:none
+out_pin:none
+
+@init
+ext_noinit = 1;
+gfx_clear = 789516; // 0x0C0C0C
+
+// ---------------- memory map ----------------
+m_vel     = 0;      // 16 pat * 10 part * 16 step   (0 = off, 1..127 = velocity)
+m_base    = 2560;   // 16 pat * 20 param            (start value of each parameter)
+m_auto    = 2880;   // 16 pat * 20 param * 16 step  (-1 = no motion on this step)
+m_live    = 8000;   // 20  live values when SEQ PARAMS is off
+m_cur     = 8020;   // 20  current values (what the Volca has)
+m_dirty   = 8040;   // 20
+m_held    = 8060;   // 20  knob currently held with the mouse
+m_lastvel = 8080;   // 10  last hit velocity per part (velocity -> level)
+m_note    = 8090;   // 10
+m_def     = 8100;   // 20  defaults
+m_sent    = 8128;   // 128 last value sent per CC number
+m_sofs    = 8256;   // 64  step offsets in this block
+m_sk      = 8320;   // 64  step counters in this block
+m_clip    = 8400;   // 500 copy/paste buffer
+
+m_note[0] = 36; m_note[1] = 38; m_note[2] = 43; m_note[3] = 50; m_note[4] = 42;
+m_note[5] = 46; m_note[6] = 39; m_note[7] = 75; m_note[8] = 67; m_note[9] = 49;
+
+!inited ? (
+  i = 0; loop(10, m_def[i] = 100; i += 1;);   // part levels
+  i = 10; loop(4, m_def[i] = 64; i += 1;);    // PCM speeds
+  m_def[14] = 64;  // stutter time
+  m_def[15] = 0;   // stutter depth (off)
+  m_def[16] = 64;  // tom decay
+  m_def[17] = 64;  // closed hat decay
+  m_def[18] = 64;  // open hat decay
+  m_def[19] = 64;  // hat grain
+
+  memset(m_vel, 0, 2560);
+  memset(m_auto, -1, 5120);
+  p = 0; loop(16, memcpy(m_base + p * 20, m_def, 20); p += 1;);
+  memcpy(m_live, m_def, 20);
+  memcpy(m_cur, m_def, 20);
+
+  // demo groove in pattern 1: four on the floor, backbeat with ghosts, eighth hats with accents
+  m_vel[0*16 + 0] = 120; m_vel[0*16 + 4] = 120; m_vel[0*16 + 8] = 120; m_vel[0*16 + 12] = 120;
+  m_vel[1*16 + 4] = 110; m_vel[1*16 + 12] = 110; m_vel[1*16 + 7] = 35; m_vel[1*16 + 15] = 35;
+  i = 0; loop(8, m_vel[4*16 + i*2] = ((i & 1) ? 55 : 105); i += 1;);
+
+  inited = 1;
+);
+
+// non-persistent state, reset on every @init
+memset(m_sent, -1, 128);
+memset(m_held, 0, 20);
+memset(m_dirty, 0, 20);
+i = 0; loop(10, m_lastvel[i] = 127; i += 1;);
+resendAll = 1;
+resync = 1;
+prevSeq = -1;
+prevVelLvl = -1;
+prevCh = -1;
+wasPlaying = 0;
+discont = 1;
+lastK = -1000000000;
+expectB = -1000000000;
+curStep = 0;
+dragKind = 0;
+pat = max(0, min(15, floor(slider4 + 0.5) - 1));
+
+// ---------------- engine functions ----------------
+function clampv(v, lo, hi) ( v < lo ? lo : (v > hi ? hi : v); );
+
+function effective(pp, p, s) local(v, i, a) (
+  v = m_base[pp * 20 + p];
+  i = 0;
+  loop(s + 1,
+    a = m_auto[pp * 320 + p * 16 + i];
+    a >= 0 ? (v = a);
+    i += 1;
+  );
+  v;
+);
+
+// s < 0 : transport stopped -> start values
+function syncParams(s) local(p, v) (
+  slider5 > 0.5 ? (
+    p = 0;
+    loop(20,
+      !m_held[p] ? (
+        v = (s < 0 ? m_base[pat * 20 + p] : effective(pat, p, s));
+        v != m_cur[p] ? ( m_cur[p] = v; m_dirty[p] = 1; );
+      );
+      p += 1;
+    );
+  );
+);
+
+function sendParam(o, p) local(val, cc) (
+  cc = 40 + p;
+  val = ((p < 10 && velLvl) ? floor(m_cur[p] * m_lastvel[p] / 127 + 0.5) : m_cur[p]);
+  m_sent[cc] != val ? (
+    midisend(o, 176 + ch, cc, val);  // 0xB0
+    m_sent[cc] = val;
+  );
+);
+
+function flushDirty(o) local(p) (
+  p = 0;
+  loop(20,
+    m_dirty[p] ? ( m_dirty[p] = 0; sendParam(o, p); );
+    p += 1;
+  );
+);
+
+function fireStep(o, k) local(s, p, v, a, part, nv) (
+  s = k - floor(k / 16) * 16;
+  curStep = s;
+  slider5 > 0.5 ? (
+    p = 0;
+    loop(20,
+      !m_held[p] ? (
+        v = (s == 0 ? m_base[pat * 20 + p] : m_cur[p]);
+        a = m_auto[pat * 320 + p * 16 + s];
+        a >= 0 ? (v = a);
+        v != m_cur[p] ? ( m_cur[p] = v; m_dirty[p] = 1; );
+      ) : (
+        m_auto[pat * 320 + p * 16 + s] = m_cur[p];  // motion record while knob is held
+      );
+      p += 1;
+    );
+  );
+  velLvl ? (
+    part = 0;
+    loop(10,
+      nv = m_vel[pat * 160 + part * 16 + s];
+      nv > 0 ? ( m_lastvel[part] = nv; m_dirty[part] = 1; );
+      part += 1;
+    );
+  );
+  flushDirty(o);
+  part = 0;
+  loop(10,
+    nv = m_vel[pat * 160 + part * 16 + s];
+    nv > 0 ? ( midisend(o, 144 + ch, m_note[part], nv); );  // 0x90
+    part += 1;
+  );
+);
+
+function switchPattern(np, o) (
+  pat = np;
+  slider4 = pat + 1;
+  sliderchange(slider4);
+  syncParams(playing ? curStep : -1);
+  flushDirty(o);
+);
+
+// ---------------- edit functions (GUI) ----------------
+function setParam(p, v) (
+  v = clampv(floor(v + 0.5), 0, 127);
+  v != m_cur[p] ? (
+    m_cur[p] = v;
+    m_dirty[p] = 1;
+    slider5 > 0.5 ? (
+      playing ? ( m_auto[pat * 320 + p * 16 + curStep] = v; ) : ( m_base[pat * 20 + p] = v; );
+    ) : (
+      m_live[p] = v;
+    );
+  );
+);
+
+function clearMotion(p) (
+  memset(m_auto + pat * 320 + p * 16, -1, 16);
+  resync = 1;
+);
+
+function paramHasMotion(p) local(i, r) (
+  r = 0; i = 0;
+  loop(16, m_auto[pat * 320 + p * 16 + i] >= 0 ? (r = 1); i += 1;);
+  r;
+);
+
+function patHasNotes(pp) local(i, r) (
+  r = 0; i = 0;
+  loop(160, m_vel[pp * 160 + i] > 0 ? (r = 1); i += 1;);
+  r;
+);
+
+function selectPattern(np) (
+  pat = np;
+  slider4 = np + 1;
+  sliderchange(slider4);
+  resync = 1;
+);
+
+function getSetting(id) (
+  id == 1 ? slider1 : (id == 2 ? slider2 : (id == 3 ? slider3 : slider7));
+);
+
+function setSetting(id, v) (
+  v = floor(v + 0.5);
+  id == 1 ? ( slider1 = clampv(v, 1, 16); sliderchange(slider1); );
+  id == 2 ? ( slider2 = clampv(v, 0, 112); sliderchange(slider2); );
+  id == 3 ? ( slider3 = clampv(v, 0, 16); sliderchange(slider3); );
+  id == 4 ? ( slider7 = clampv(v, 1, 127); sliderchange(slider7); );
+);
+
+// ---------------- names ----------------
+function partName(i) (
+  i == 0 ? "KICK" : i == 1 ? "SNARE" : i == 2 ? "LO TOM" : i == 3 ? "HI TOM" : i == 4 ? "CL HAT" :
+  i == 5 ? "OP HAT" : i == 6 ? "CLAP" : i == 7 ? "CLAVES" : i == 8 ? "AGOGO" : "CRASH";
+);
+
+function paramName(p) (
+  p < 10 ? partName(p) :
+  p == 10 ? "CLAP" : p == 11 ? "CLAVES" : p == 12 ? "AGOGO" : p == 13 ? "CRASH" :
+  p == 14 ? "STUTTER TIME" : p == 15 ? "STUTTER DEPTH" : p == 16 ? "TOM DECAY" :
+  p == 17 ? "CL HAT DECAY" : p == 18 ? "OP HAT DECAY" : "HAT GRAIN";
+);
+
+function paramKind(p) (
+  p < 10 ? "LEVEL" : p < 14 ? "PCM SPEED" : "";
+);
+
+function pcName(n) local(c) (
+  c = n - floor(n / 12) * 12;
+  c == 0 ? "C" : c == 1 ? "C#" : c == 2 ? "D" : c == 3 ? "D#" : c == 4 ? "E" : c == 5 ? "F" :
+  c == 6 ? "F#" : c == 7 ? "G" : c == 8 ? "G#" : c == 9 ? "A" : c == 10 ? "A#" : "B";
+);
+
+// note names follow the volca chart convention: 36 = C1
+function noteOct(n) ( floor(n / 12) - 2; );
+
+// ---------------- drawing helpers ----------------
+function setcol(r, g, b) ( gfx_r = r / 255; gfx_g = g / 255; gfx_b = b / 255; gfx_a = 1; );
+function frect(x, y, w, h) ( gfx_rect(ox + x * sc, oy + y * sc, max(1, w * sc), max(1, h * sc)); );
+function fcirc(x, y, r) ( gfx_circle(ox + x * sc, oy + y * sc, r * sc, 1, 1); );
+function ocirc(x, y, r) ( gfx_circle(ox + x * sc, oy + y * sc, r * sc, 0, 1); );
+function sline(x1, y1, x2, y2) ( gfx_line(ox + x1 * sc, oy + y1 * sc, ox + x2 * sc, oy + y2 * sc, 1); );
+function textAt(x, y, w, h, s, align) local(tw, th) (
+  gfx_measurestr(s, tw, th);
+  gfx_x = (align == 0 ? ox + (x + w / 2) * sc - tw / 2 : (align < 0 ? ox + x * sc : ox + (x + w) * sc - tw));
+  gfx_y = oy + (y + h / 2) * sc - th / 2;
+  gfx_drawstr(s);
+);
+function hit(x, y, w, h) ( mx >= x && mx < x + w && my >= y && my < y + h; );
+
+function ybar(x, y, w, h, s) (
+  setcol(245, 212, 31); frect(x, y, w, h);
+  setcol(12, 12, 12); gfx_setfont(1); textAt(x, y, w, h, s, 0);
+);
+
+function wlabel(x, y, w, s) (
+  setcol(225, 225, 225); gfx_setfont(1); textAt(x, y, w, 12, s, 0);
+);
+
+function arcSeg(cx, cy, rr, n) local(i, a1, a2) (
+  i = 0;
+  loop(n,
+    a1 = -2.356 + 4.712 * i / 24;
+    a2 = -2.356 + 4.712 * (i + 1) / 24;
+    sline(cx + sin(a1) * rr, cy - cos(a1) * rr, cx + sin(a2) * rr, cy - cos(a2) * rr);
+    i += 1;
+  );
+);
+
+function knob(cx, cy, r, p) local(v, ang, dx, dy, over, n) (
+  v = m_cur[p];
+  dx = mx - cx; dy = my - cy;
+  over = (dx * dx + dy * dy <= (r + 5) * (r + 5));
+  setcol(48, 48, 48); fcirc(cx, cy, r + 5);
+  setcol(30, 30, 30); arcSeg(cx, cy, r + 2.5, 24); arcSeg(cx, cy, r + 3.5, 24);
+  n = floor(24 * v / 127 + 0.5);
+  setcol(243, 140, 30); arcSeg(cx, cy, r + 2.5, n); arcSeg(cx, cy, r + 3.5, n);
+  setcol(16, 16, 16); fcirc(cx, cy, r);
+  setcol(70, 70, 70); ocirc(cx, cy, r);
+  ang = -2.356 + 4.712 * v / 127;
+  setcol(235, 235, 235);
+  sline(cx + sin(ang) * r * 0.25, cy - cos(ang) * r * 0.25, cx + sin(ang) * r * 0.9, cy - cos(ang) * r * 0.9);
+  (slider5 > 0.5 && paramHasMotion(p)) ? ( setcol(255, 60, 30); fcirc(cx + r * 0.8, cy - r * 0.8, 2.5); );
+  m_held[p] ? ( setcol(243, 240, 181); ocirc(cx, cy, r + 5); );
+  over ? ( hoverP = p; );
+  (over && mdown && dragKind == 0) ? (
+    dragKind = 1; dragId = p; dragAcc = v; dragLastY = mouse_y; m_held[p] = 1;
+  );
+  (over && rdown) ? ( clearMotion(p); );
+  (over && wheel != 0 && dragKind == 0) ? ( setParam(p, v + wheel * (shift ? 1 : 4)); );
+);
+
+function colX(s) ( 175 + s * 50 + floor(s / 4) * 4; );
+
+function pad(part, s, x, y, w, h) local(idx, v, over, fh, isPlay) (
+  idx = pat * 160 + part * 16 + s;
+  v = m_vel[idx];
+  isPlay = (playing && s == curStep);
+  over = hit(x, y, w, h);
+  v > 0 ? (
+    setcol(96, 77, 48); frect(x, y, w, h);
+    fh = (h - 14) * v / 127;
+    setcol(216, 178, 114); frect(x + 3, y + h - 3 - fh, w - 6, fh);
+  ) : (
+    setcol(66, 55, 38); frect(x, y, w, h);
+  );
+  setcol(40, 33, 22); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  isPlay ? ( setcol(255, 240, 200); gfx_a = 0.2; frect(x, y, w, h); gfx_a = 1; );
+  over ? ( setcol(255, 255, 255); gfx_a = 0.12; frect(x, y, w, h); gfx_a = 1; );
+  isPlay ? setcol(255, 80, 45) : (v > 0 ? setcol(150, 35, 22) : setcol(48, 22, 16));
+  fcirc(x + w / 2, y + 6, 3);
+  over ? ( hoverPad = idx; hoverPart = part; hoverStep = s; );
+  (over && mdown && dragKind == 0) ? (
+    dragKind = 2; dragId = idx; padWasOn = (v > 0);
+    padStartVel = (v > 0 ? v : floor(slider7 + 0.5));
+    m_vel[idx] = padStartVel; dragStartY = mouse_y; padMoved = 0;
+  );
+  (over && rdown) ? ( m_vel[idx] = 0; );
+  (over && wheel != 0 && v > 0 && dragKind == 0) ? (
+    m_vel[idx] = clampv(floor(v + wheel * (shift ? 1 : 4)), 1, 127);
+  );
+);
+
+function button(x, y, w, h, label, lit) local(over) (
+  over = hit(x, y, w, h);
+  strlen(label) ? ( wlabel(x - 15, y - 15, w + 30, label); );
+  lit ? setcol(243, 240, 181) : setcol(158, 158, 158);
+  frect(x, y, w, h);
+  over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, y, w, h); gfx_a = 1; );
+  setcol(70, 70, 70); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  (over && mdown && dragKind == 0);
+);
+
+function valbox(x, y, w, h, id, label) local(over, v, hi) (
+  over = hit(x, y, w, h);
+  wlabel(x, y - 15, w, label);
+  setcol(38, 6, 6); frect(x, y, w, h);
+  setcol(255, 50, 32); gfx_setfont(2);
+  v = floor(getSetting(id) + 0.5);
+  id == 2 ? (
+    hi = v + 15;
+    sprintf(#vb, "%s%d-%s%d", pcName(v), noteOct(v), pcName(hi), noteOct(hi));
+  ) : id == 3 ? (
+    v == 0 ? strcpy(#vb, "OMNI") : sprintf(#vb, "%d", v);
+  ) : (
+    sprintf(#vb, "%d", v);
+  );
+  textAt(x, y, w, h, #vb, 0);
+  over ? ( hoverSet = id; );
+  (over && mdown && dragKind == 0) ? ( dragKind = 3; dragId = id; dragAcc = v; dragLastY = mouse_y; );
+  (over && wheel != 0 && dragKind == 0) ? ( setSetting(id, v + wheel); );
+);
+
+function screw(x, y) (
+  setcol(55, 55, 55); fcirc(x, y, 4);
+  setcol(25, 25, 25); sline(x - 2.5, y - 2.5, x + 2.5, y + 2.5);
+);
+
+@slider
+np = max(0, min(15, floor(slider4 + 0.5) - 1));
+np != pat ? ( pat = np; resync = 1; );
+
+@block
+ch = clampv(floor(slider1 + 0.5) - 1, 0, 15);
+velLvl = (slider6 > 0.5);
+seqOn = (slider5 > 0.5);
+playing = ((play_state & 1) ? 1 : 0);   // 1 = playing, 5 = recording
+
+// a knob left "held" because the editor closed mid-drag
+(dragKind != 0 && time_precise() - gfxTime > 0.5) ? ( memset(m_held, 0, 20); dragKind = 0; );
+
+ch != prevCh ? ( prevCh = ch; resendAll = 1; );
+
+seqOn != prevSeq ? (
+  seqOn ? ( resync = 1; ) : ( prevSeq >= 0 ? memcpy(m_live, m_cur, 20); );
+  prevSeq = seqOn;
+);
+
+velLvl != prevVelLvl ? (
+  prevVelLvl = velLvl;
+  i = 0; loop(10, m_lastvel[i] = 127; m_dirty[i] = 1; i += 1;);
+);
+
+(playing && !wasPlaying) ? ( resendAll = 1; discont = 1; );
+(!playing && wasPlaying) ? (
+  i = 0; loop(10, m_lastvel[i] = 127; m_dirty[i] = 1; i += 1;);
+  resync = 1;
+);
+wasPlaying = playing;
+
+resendAll ? (
+  memset(m_sent, -1, 128);
+  i = 0; loop(20, m_dirty[i] = 1; i += 1;);
+  resendAll = 0;
+);
+
+// ---- schedule the 16th-note boundaries that fall inside this block ----
+nSteps = 0;
+playing ? (
+  bps = tempo / (60 * srate);          // beats per sample
+  startB = beat_position;
+  (discont || abs(startB - expectB) > 0.05) ? (
+    discont = 0;
+    lastK = -1000000000;
+    kf = floor(startB * 4 + 0.000001);
+    curStep = kf - floor(kf / 16) * 16;
+    resync = 0;
+    syncParams(curStep);
+  );
+  endB = startB + samplesblock * bps;
+  k = ceil(startB * 4 - 0.000001);
+  k <= lastK ? ( k = lastK + 1; );
+  while (k < endB * 4 && nSteps < 64) (
+    m_sofs[nSteps] = max(0, min(samplesblock - 1, floor((k / 4 - startB) / bps)));
+    m_sk[nSteps] = k;
+    nSteps += 1;
+    lastK = k;
+    k += 1;
+  );
+  expectB = endB;
+);
+
+resync ? ( resync = 0; syncParams(playing ? curStep : -1); );
+flushDirty(0);
+
+// ---- merge incoming MIDI with generated steps, in offset order ----
+swBase = floor(slider2 + 0.5);
+swCh = floor(slider3 + 0.5);
+si = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  while (si < nSteps && m_sofs[si] <= ofs) ( fireStep(m_sofs[si], m_sk[si]); si += 1; );
+  st = (m1 & 240);
+  mc = (m1 & 15);
+  consumed = 0;
+  ((st == 144 || st == 128) && m2 >= swBase && m2 < swBase + 16 && (swCh == 0 || mc == swCh - 1)) ? (
+    consumed = 1;
+    (st == 144 && m3 > 0) ? ( switchPattern(m2 - swBase, ofs); );
+  );
+  !consumed ? (
+    // live-played volca notes also get velocity -> level
+    (velLvl && st == 144 && m3 > 0 && mc == ch) ? (
+      i = 0;
+      loop(10, m_note[i] == m2 ? ( m_lastvel[i] = m3; sendParam(ofs, i); ); i += 1;);
+    );
+    midisend(ofs, m1, m2, m3);
+  );
+);
+while (si < nSteps) ( fireStep(m_sofs[si], m_sk[si]); si += 1; );
+
+@serialize
+sver = 1;
+file_var(0, sver);
+file_mem(0, m_vel, 2560);
+file_mem(0, m_base, 320);
+file_mem(0, m_auto, 5120);
+file_mem(0, m_live, 20);
+file_avail(0) >= 0 ? (
+  memcpy(m_cur, m_live, 20);
+  resync = 1;
+  resendAll = 1;
+);
+
+@gfx 1000 640
+gfxTime = time_precise();
+sc = min(gfx_w / 1000, gfx_h / 640);
+sc < 0.2 ? ( sc = 0.2; );
+ox = floor((gfx_w - 1000 * sc) / 2);
+oy = floor((gfx_h - 640 * sc) / 2);
+sc != fontSc ? (
+  fontSc = sc;
+  gfx_setfont(1, "Arial", max(7, 11 * sc), 'b');
+  gfx_setfont(2, "Arial", max(8, 13 * sc), 'b');
+  gfx_setfont(3, "Arial", max(10, 26 * sc), 'bi');
+  gfx_setfont(4, "Courier New", max(10, 34 * sc), 'b');
+  gfx_setfont(5, "Arial", max(6, 10 * sc));
+);
+
+mx = (mouse_x - ox) / sc;
+my = (mouse_y - oy) / sc;
+lmb = ((mouse_cap & 1) ? 1 : 0);
+rmb = ((mouse_cap & 2) ? 1 : 0);
+shift = ((mouse_cap & 8) ? 1 : 0);
+mdown = (lmb && !lastL);
+rdown = (rmb && !lastR);
+wheel = mouse_wheel / 120;
+mouse_wheel = 0;
+hoverP = -1; hoverPad = -1; hoverSet = 0;
+
+// ---- continue drags ----
+dragKind == 1 ? (
+  lmb ? (
+    dragAcc = clampv(dragAcc + (dragLastY - mouse_y) / sc * (shift ? 0.15 : 0.75), 0, 127);
+    dragLastY = mouse_y;
+    setParam(dragId, dragAcc);
+  ) : ( m_held[dragId] = 0; dragKind = 0; );
+);
+dragKind == 2 ? (
+  lmb ? (
+    dy = (dragStartY - mouse_y) / sc;
+    abs(dy) > 3 ? ( padMoved = 1; );
+    padMoved ? ( m_vel[dragId] = clampv(floor(padStartVel + dy * 0.8 + 0.5), 1, 127); );
+  ) : (
+    (!padMoved && padWasOn) ? ( m_vel[dragId] = 0; );
+    dragKind = 0;
+  );
+);
+dragKind == 3 ? (
+  lmb ? (
+    dragAcc += (dragLastY - mouse_y) / sc * 0.15;
+    dragLastY = mouse_y;
+    setSetting(dragId, dragAcc);
+    dragAcc = getSetting(dragId) + (dragAcc - floor(dragAcc + 0.5));
+  ) : ( dragKind = 0; );
+);
+
+// ---- panel ----
+setcol(22, 22, 22); frect(0, 0, 1000, 640);
+setcol(58, 58, 58);
+sline(0, 0, 999, 0); sline(0, 639, 999, 639); sline(0, 0, 0, 639); sline(999, 0, 999, 639);
+sline(213, 10, 213, 192); sline(563, 10, 563, 192);
+sline(10, 200, 990, 200);
+screw(8, 8); screw(992, 8); screw(8, 632); screw(992, 632);
+
+// ---- STUTTER ----
+wlabel(15, 8, 190, "STUTTER");
+knob(62, 64, 25, 14);
+knob(158, 64, 25, 15);
+wlabel(22, 98, 80, "TIME");
+wlabel(118, 98, 80, "DEPTH");
+
+// ---- TOM / HAT ----
+wlabel(230, 22, 80, "DECAY");
+wlabel(335, 22, 80, "CL DECAY");
+wlabel(405, 22, 80, "OP DECAY");
+wlabel(475, 22, 80, "GRAIN");
+knob(270, 66, 21, 16);
+knob(375, 66, 21, 17);
+knob(445, 66, 21, 18);
+knob(515, 66, 21, 19);
+ybar(235, 104, 70, 18, "TOM");
+ybar(340, 104, 210, 18, "HAT");
+
+button(235, 160, 96, 26, "SEQ ALL PARAMS", slider5 > 0.5) ? (
+  slider5 = (slider5 > 0.5 ? 0 : 1); sliderchange(slider5);
+);
+button(345, 160, 96, 26, "VEL > LEVEL", slider6 > 0.5) ? (
+  slider6 = (slider6 > 0.5 ? 0 : 1); sliderchange(slider6);
+);
+wlabel(455, 145, 96, "PLAY");
+playing ? setcol(243, 240, 181) : setcol(90, 90, 90);
+frect(468, 160, 70, 26);
+setcol(30, 30, 30);
+gfx_triangle(ox + 497 * sc, oy + 166 * sc, ox + 497 * sc, oy + 180 * sc, ox + 509 * sc, oy + 173 * sc);
+
+// ---- title + controls ----
+setcol(243, 140, 30); gfx_setfont(3); textAt(570, 4, 415, 30, "beat sequencer", 1);
+setcol(130, 130, 130); gfx_setfont(5); textAt(570, 32, 415, 12, "for volca beats", 1);
+
+wlabel(575, 46, 105, "PATTERN");
+button(575, 62, 50, 24, "", 0) ? ( selectPattern((pat + 15) % 16); );
+button(630, 62, 50, 24, "", 0) ? ( selectPattern((pat + 1) % 16); );
+setcol(20, 20, 20); gfx_setfont(2);
+textAt(575, 62, 50, 24, "<", 0); textAt(630, 62, 50, 24, ">", 0);
+button(698, 62, 60, 24, "COPY", 0) ? (
+  memcpy(m_clip, m_vel + pat * 160, 160);
+  memcpy(m_clip + 160, m_base + pat * 20, 20);
+  memcpy(m_clip + 180, m_auto + pat * 320, 320);
+  hasClip = 1;
+);
+button(766, 62, 60, 24, "PASTE", hasClip) ? (
+  hasClip ? (
+    memcpy(m_vel + pat * 160, m_clip, 160);
+    memcpy(m_base + pat * 20, m_clip + 160, 20);
+    memcpy(m_auto + pat * 320, m_clip + 180, 320);
+    resync = 1;
+  );
+);
+button(834, 62, 70, 24, "CLR STEPS", 0) ? ( memset(m_vel + pat * 160, 0, 160); );
+button(912, 62, 72, 24, "CLR MOTION", 0) ? ( memset(m_auto + pat * 320, -1, 320); resync = 1; );
+
+valbox(575, 112, 90, 24, 1, "MIDI CH");
+valbox(675, 112, 110, 24, 2, "SWITCH NOTES");
+valbox(795, 112, 85, 24, 3, "SWITCH CH");
+valbox(890, 112, 94, 24, 4, "NEW VEL");
+
+button(575, 160, 90, 26, "SEND ALL", 0) ? ( resendAll = 1; );
+setcol(120, 120, 120); gfx_setfont(5);
+textAt(680, 152, 305, 12, "pad: click on/off, drag or wheel = velocity", -1);
+textAt(680, 165, 305, 12, "knob: drag, shift = fine, right-click = clear motion", -1);
+textAt(680, 178, 305, 12, "readouts: drag or wheel", -1);
+
+// ---- pattern row ----
+wlabel(15, 219, 80, "PATTERN");
+i = 0;
+loop(16,
+  x = colX(i);
+  over = hit(x, 210, 46, 26);
+  i == pat ? setcol(243, 240, 181) : setcol(158, 158, 158);
+  frect(x, 210, 46, 26);
+  over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, 210, 46, 26); gfx_a = 1; );
+  setcol(20, 20, 20); gfx_setfont(2);
+  sprintf(#t, "%d", i + 1); textAt(x, 210, 46, 26, #t, 0);
+  patHasNotes(i) ? setcol(220, 50, 30) : setcol(90, 60, 55);
+  fcirc(x + 40, 216, 2);
+  (over && mdown && dragKind == 0) ? ( selectPattern(i); );
+  i += 1;
+);
+
+// ---- instrument rows ----
+setcol(150, 150, 150); gfx_setfont(5);
+textAt(90, 241, 40, 10, "LEVEL", 0);
+textAt(127, 241, 40, 10, "SPEED", 0);
+r = 0;
+loop(10,
+  y = 252 + r * 38;
+  ybar(15, y + 8, 72, 18, partName(r));
+  knob(110, y + 17, 12, r);
+  r >= 6 ? ( knob(147, y + 17, 12, 4 + r); );
+  s = 0;
+  loop(16, pad(r, s, colX(s), y, 46, 34); s += 1;);
+  r += 1;
+);
+
+// ---- display + status (drawn last so hover info from this frame is used) ----
+dragKind == 1 ? ( sprintf(#disp, "%4d", m_cur[dragId]); )
+: dragKind == 2 ? ( sprintf(#disp, "v%3d", m_vel[dragId]); )
+: hoverPad >= 0 ? ( m_vel[hoverPad] > 0 ? sprintf(#disp, "v%3d", m_vel[hoverPad]) : strcpy(#disp, " ---"); )
+: hoverP >= 0 ? ( sprintf(#disp, "%4d", m_cur[hoverP]); )
+: playing ? ( sprintf(#disp, "%2d.%02d", pat + 1, curStep + 1); )
+: ( sprintf(#disp, "P-%02d", pat + 1); );
+
+setcol(38, 6, 6); frect(25, 120, 170, 46);
+setcol(255, 50, 32); gfx_setfont(4); textAt(25, 120, 170, 46, #disp, 0);
+
+pk = (dragKind == 1 ? dragId : hoverP);
+pk >= 0 ? (
+  sprintf(#st, "%s %s  CC%d", paramName(pk), paramKind(pk), 40 + pk);
+) : (dragKind == 2 || hoverPad >= 0) ? (
+  hp = (dragKind == 2 ? dragId : hoverPad) - pat * 160;
+  sprintf(#st, "%s  STEP %d  NOTE %d", partName(floor(hp / 16)), (hp % 16) + 1, m_note[floor(hp / 16)]);
+) : (
+  sprintf(#st, "PATTERN %d  %s", pat + 1, slider5 > 0.5 ? "SEQ PARAMS ON" : "LIVE PARAMS");
+);
+setcol(150, 150, 150); gfx_setfont(5); textAt(15, 172, 190, 14, #st, 0);
+
+lastL = lmb;
+lastR = rmb;
