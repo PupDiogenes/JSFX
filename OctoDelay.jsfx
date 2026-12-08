@@ -1,0 +1,840 @@
+desc:OctoDelay - round-robin 8x stereo delay + reverb (stereo in/out)
+//tags: delay reverb multitap round-robin tempo-sync
+//author: Designed by PupDiogenes. Code translated from natural language by Anthropic Opus 5.5.
+
+options:maxmem=32000000
+
+in_pin:Input L
+in_pin:Input R
+out_pin:Output L
+out_pin:Output R
+
+slider1:0.25<0.0625,8,0>-Step (beats)
+slider2:8<1,8,0>-Channels
+slider3:3<0,50,0>-Fade (ms)
+slider4:0<-60,6,0>-Dry (dB)
+slider5:-6<-60,6,0>-Wet (dB)
+slider6:1<0,1,1{Off,On}>-Ch1 Sync
+slider7:0.75<0.0625,8,0>-Ch1 Time (beats)
+slider8:375<1,6000,0>-Ch1 Time (ms)
+slider9:35<0,100,0>-Ch1 Feedback (%)
+slider10:8000<20,20000,0>-Ch1 Lowpass (Hz)
+slider11:80<20,20000,0>-Ch1 Highpass (Hz)
+slider12:100<-100,100,0>-Ch1 Width (%)
+slider13:-70<-100,100,0>-Ch1 Pan
+slider14:-6<-60,6,0>-Ch1 Level (dB)
+slider15:30<0,100,0>-Ch1 Reverb mix (%)
+slider16:2<0.1,20,0>-Ch1 Decay RT60 (s)
+slider17:100<50,200,0>-Ch1 Size (%)
+slider18:6000<20,20000,0>-Ch1 Damping (Hz)
+slider19:-6<-60,6,0>-Ch1 Early (dB)
+slider20:0<0,1,1{Off,On}>-Ch1 Freeze
+slider21:1<0,1,1{Off,On}>-Ch2 Sync
+slider22:0.5<0.0625,8,0>-Ch2 Time (beats)
+slider23:375<1,6000,0>-Ch2 Time (ms)
+slider24:35<0,100,0>-Ch2 Feedback (%)
+slider25:8000<20,20000,0>-Ch2 Lowpass (Hz)
+slider26:80<20,20000,0>-Ch2 Highpass (Hz)
+slider27:100<-100,100,0>-Ch2 Width (%)
+slider28:-50<-100,100,0>-Ch2 Pan
+slider29:-6<-60,6,0>-Ch2 Level (dB)
+slider30:30<0,100,0>-Ch2 Reverb mix (%)
+slider31:2<0.1,20,0>-Ch2 Decay RT60 (s)
+slider32:100<50,200,0>-Ch2 Size (%)
+slider33:6000<20,20000,0>-Ch2 Damping (Hz)
+slider34:-6<-60,6,0>-Ch2 Early (dB)
+slider35:0<0,1,1{Off,On}>-Ch2 Freeze
+slider36:1<0,1,1{Off,On}>-Ch3 Sync
+slider37:1<0.0625,8,0>-Ch3 Time (beats)
+slider38:375<1,6000,0>-Ch3 Time (ms)
+slider39:35<0,100,0>-Ch3 Feedback (%)
+slider40:8000<20,20000,0>-Ch3 Lowpass (Hz)
+slider41:80<20,20000,0>-Ch3 Highpass (Hz)
+slider42:100<-100,100,0>-Ch3 Width (%)
+slider43:-30<-100,100,0>-Ch3 Pan
+slider44:-6<-60,6,0>-Ch3 Level (dB)
+slider45:30<0,100,0>-Ch3 Reverb mix (%)
+slider46:2<0.1,20,0>-Ch3 Decay RT60 (s)
+slider47:100<50,200,0>-Ch3 Size (%)
+slider48:6000<20,20000,0>-Ch3 Damping (Hz)
+slider49:-6<-60,6,0>-Ch3 Early (dB)
+slider50:0<0,1,1{Off,On}>-Ch3 Freeze
+slider51:1<0,1,1{Off,On}>-Ch4 Sync
+slider52:0.375<0.0625,8,0>-Ch4 Time (beats)
+slider53:375<1,6000,0>-Ch4 Time (ms)
+slider54:35<0,100,0>-Ch4 Feedback (%)
+slider55:8000<20,20000,0>-Ch4 Lowpass (Hz)
+slider56:80<20,20000,0>-Ch4 Highpass (Hz)
+slider57:100<-100,100,0>-Ch4 Width (%)
+slider58:-10<-100,100,0>-Ch4 Pan
+slider59:-6<-60,6,0>-Ch4 Level (dB)
+slider60:30<0,100,0>-Ch4 Reverb mix (%)
+slider61:2<0.1,20,0>-Ch4 Decay RT60 (s)
+slider62:100<50,200,0>-Ch4 Size (%)
+slider63:6000<20,20000,0>-Ch4 Damping (Hz)
+slider64:-6<-60,6,0>-Ch4 Early (dB)
+slider65:0<0,1,1{Off,On}>-Ch4 Freeze
+slider66:1<0,1,1{Off,On}>-Ch5 Sync
+slider67:1.5<0.0625,8,0>-Ch5 Time (beats)
+slider68:375<1,6000,0>-Ch5 Time (ms)
+slider69:35<0,100,0>-Ch5 Feedback (%)
+slider70:8000<20,20000,0>-Ch5 Lowpass (Hz)
+slider71:80<20,20000,0>-Ch5 Highpass (Hz)
+slider72:100<-100,100,0>-Ch5 Width (%)
+slider73:10<-100,100,0>-Ch5 Pan
+slider74:-6<-60,6,0>-Ch5 Level (dB)
+slider75:30<0,100,0>-Ch5 Reverb mix (%)
+slider76:2<0.1,20,0>-Ch5 Decay RT60 (s)
+slider77:100<50,200,0>-Ch5 Size (%)
+slider78:6000<20,20000,0>-Ch5 Damping (Hz)
+slider79:-6<-60,6,0>-Ch5 Early (dB)
+slider80:0<0,1,1{Off,On}>-Ch5 Freeze
+slider81:1<0,1,1{Off,On}>-Ch6 Sync
+slider82:0.25<0.0625,8,0>-Ch6 Time (beats)
+slider83:375<1,6000,0>-Ch6 Time (ms)
+slider84:35<0,100,0>-Ch6 Feedback (%)
+slider85:8000<20,20000,0>-Ch6 Lowpass (Hz)
+slider86:80<20,20000,0>-Ch6 Highpass (Hz)
+slider87:100<-100,100,0>-Ch6 Width (%)
+slider88:30<-100,100,0>-Ch6 Pan
+slider89:-6<-60,6,0>-Ch6 Level (dB)
+slider90:30<0,100,0>-Ch6 Reverb mix (%)
+slider91:2<0.1,20,0>-Ch6 Decay RT60 (s)
+slider92:100<50,200,0>-Ch6 Size (%)
+slider93:6000<20,20000,0>-Ch6 Damping (Hz)
+slider94:-6<-60,6,0>-Ch6 Early (dB)
+slider95:0<0,1,1{Off,On}>-Ch6 Freeze
+slider96:1<0,1,1{Off,On}>-Ch7 Sync
+slider97:2<0.0625,8,0>-Ch7 Time (beats)
+slider98:375<1,6000,0>-Ch7 Time (ms)
+slider99:35<0,100,0>-Ch7 Feedback (%)
+slider100:8000<20,20000,0>-Ch7 Lowpass (Hz)
+slider101:80<20,20000,0>-Ch7 Highpass (Hz)
+slider102:100<-100,100,0>-Ch7 Width (%)
+slider103:50<-100,100,0>-Ch7 Pan
+slider104:-6<-60,6,0>-Ch7 Level (dB)
+slider105:30<0,100,0>-Ch7 Reverb mix (%)
+slider106:2<0.1,20,0>-Ch7 Decay RT60 (s)
+slider107:100<50,200,0>-Ch7 Size (%)
+slider108:6000<20,20000,0>-Ch7 Damping (Hz)
+slider109:-6<-60,6,0>-Ch7 Early (dB)
+slider110:0<0,1,1{Off,On}>-Ch7 Freeze
+slider111:1<0,1,1{Off,On}>-Ch8 Sync
+slider112:0.666667<0.0625,8,0>-Ch8 Time (beats)
+slider113:375<1,6000,0>-Ch8 Time (ms)
+slider114:35<0,100,0>-Ch8 Feedback (%)
+slider115:8000<20,20000,0>-Ch8 Lowpass (Hz)
+slider116:80<20,20000,0>-Ch8 Highpass (Hz)
+slider117:100<-100,100,0>-Ch8 Width (%)
+slider118:70<-100,100,0>-Ch8 Pan
+slider119:-6<-60,6,0>-Ch8 Level (dB)
+slider120:30<0,100,0>-Ch8 Reverb mix (%)
+slider121:2<0.1,20,0>-Ch8 Decay RT60 (s)
+slider122:100<50,200,0>-Ch8 Size (%)
+slider123:6000<20,20000,0>-Ch8 Damping (Hz)
+slider124:-6<-60,6,0>-Ch8 Early (dB)
+slider125:0<0,1,1{Off,On}>-Ch8 Freeze
+
+@init
+// ================= tables =================
+TUNE = 0;     // reverb comb 0-7, allpass 8-11 (samples @44.1k)
+TUNE[0]=1116; TUNE[1]=1188; TUNE[2]=1277; TUNE[3]=1356;
+TUNE[4]=1422; TUNE[5]=1491; TUNE[6]=1557; TUNE[7]=1617;
+TUNE[8]=556;  TUNE[9]=441;  TUNE[10]=341; TUNE[11]=225;
+ERT = 16; ERG = 40;   // early reflections
+ERT[0]=0.0043; ERT[1]=0.0215; ERT[2]=0.0225; ERT[3]=0.0268; ERT[4]=0.0270; ERT[5]=0.0298;
+ERT[6]=0.0458; ERT[7]=0.0485; ERT[8]=0.0572; ERT[9]=0.0587; ERT[10]=0.0595; ERT[11]=0.0612;
+ERT[12]=0.0707; ERT[13]=0.0708; ERT[14]=0.0726; ERT[15]=0.0741; ERT[16]=0.0753; ERT[17]=0.0797;
+ERG[0]=0.841; ERG[1]=0.504; ERG[2]=0.491; ERG[3]=0.379; ERG[4]=0.380; ERG[5]=0.346;
+ERG[6]=0.289; ERG[7]=0.272; ERG[8]=0.192; ERG[9]=0.193; ERG[10]=0.217; ERG[11]=0.181;
+ERG[12]=0.180; ERG[13]=0.181; ERG[14]=0.176; ERG[15]=0.142; ERG[16]=0.167; ERG[17]=0.134;
+k = 0; loop(18, ERG[k] *= 0.35; k += 1;);
+
+NV = 64; NVC = 21;    // musical note values in beats
+NV[0]=1/16; NV[1]=1/12; NV[2]=3/32; NV[3]=1/8; NV[4]=1/6; NV[5]=3/16; NV[6]=1/4;
+NV[7]=1/3; NV[8]=3/8; NV[9]=1/2; NV[10]=2/3; NV[11]=3/4; NV[12]=1; NV[13]=4/3;
+NV[14]=3/2; NV[15]=2; NV[16]=8/3; NV[17]=3; NV[18]=4; NV[19]=6; NV[20]=8;
+
+KMIN = 96; KMAX = 112; KLOG = 128;   // per parameter kind
+// 0 ms, 1 beats, 2 pct, 3 Hz, 4 bipolar, 5 pan, 6 dB, 7 RT60, 8 size, 9 toggle, 10 channels, 11 fade
+KMIN[0]=1;    KMAX[0]=6000;  KLOG[0]=1;
+KMIN[1]=1/16; KMAX[1]=8;     KLOG[1]=1;
+KMIN[2]=0;    KMAX[2]=100;   KLOG[2]=0;
+KMIN[3]=20;   KMAX[3]=20000; KLOG[3]=1;
+KMIN[4]=-100; KMAX[4]=100;   KLOG[4]=0;
+KMIN[5]=-100; KMAX[5]=100;   KLOG[5]=0;
+KMIN[6]=-60;  KMAX[6]=6;     KLOG[6]=0;
+KMIN[7]=0.1;  KMAX[7]=20;    KLOG[7]=1;
+KMIN[8]=50;   KMAX[8]=200;   KLOG[8]=0;
+KMIN[9]=0;    KMAX[9]=1;     KLOG[9]=0;
+KMIN[10]=1;   KMAX[10]=8;    KLOG[10]=0;
+KMIN[11]=0;   KMAX[11]=50;   KLOG[11]=0;
+
+KIND = 160;   // kind of each slider (index = slider number)
+SDEF = 300;   // default of each slider
+KIND[1]=1; SDEF[1]=0.25;
+KIND[2]=10; SDEF[2]=8;
+KIND[3]=11; SDEF[3]=3;
+KIND[4]=6; SDEF[4]=0;
+KIND[5]=6; SDEF[5]=-6;
+KIND[6]=9; SDEF[6]=1;
+KIND[7]=1; SDEF[7]=0.75;
+KIND[8]=0; SDEF[8]=375;
+KIND[9]=2; SDEF[9]=35;
+KIND[10]=3; SDEF[10]=8000;
+KIND[11]=3; SDEF[11]=80;
+KIND[12]=4; SDEF[12]=100;
+KIND[13]=5; SDEF[13]=-70;
+KIND[14]=6; SDEF[14]=-6;
+KIND[15]=2; SDEF[15]=30;
+KIND[16]=7; SDEF[16]=2;
+KIND[17]=8; SDEF[17]=100;
+KIND[18]=3; SDEF[18]=6000;
+KIND[19]=6; SDEF[19]=-6;
+KIND[20]=9; SDEF[20]=0;
+KIND[21]=9; SDEF[21]=1;
+KIND[22]=1; SDEF[22]=0.5;
+KIND[23]=0; SDEF[23]=375;
+KIND[24]=2; SDEF[24]=35;
+KIND[25]=3; SDEF[25]=8000;
+KIND[26]=3; SDEF[26]=80;
+KIND[27]=4; SDEF[27]=100;
+KIND[28]=5; SDEF[28]=-50;
+KIND[29]=6; SDEF[29]=-6;
+KIND[30]=2; SDEF[30]=30;
+KIND[31]=7; SDEF[31]=2;
+KIND[32]=8; SDEF[32]=100;
+KIND[33]=3; SDEF[33]=6000;
+KIND[34]=6; SDEF[34]=-6;
+KIND[35]=9; SDEF[35]=0;
+KIND[36]=9; SDEF[36]=1;
+KIND[37]=1; SDEF[37]=1;
+KIND[38]=0; SDEF[38]=375;
+KIND[39]=2; SDEF[39]=35;
+KIND[40]=3; SDEF[40]=8000;
+KIND[41]=3; SDEF[41]=80;
+KIND[42]=4; SDEF[42]=100;
+KIND[43]=5; SDEF[43]=-30;
+KIND[44]=6; SDEF[44]=-6;
+KIND[45]=2; SDEF[45]=30;
+KIND[46]=7; SDEF[46]=2;
+KIND[47]=8; SDEF[47]=100;
+KIND[48]=3; SDEF[48]=6000;
+KIND[49]=6; SDEF[49]=-6;
+KIND[50]=9; SDEF[50]=0;
+KIND[51]=9; SDEF[51]=1;
+KIND[52]=1; SDEF[52]=0.375;
+KIND[53]=0; SDEF[53]=375;
+KIND[54]=2; SDEF[54]=35;
+KIND[55]=3; SDEF[55]=8000;
+KIND[56]=3; SDEF[56]=80;
+KIND[57]=4; SDEF[57]=100;
+KIND[58]=5; SDEF[58]=-10;
+KIND[59]=6; SDEF[59]=-6;
+KIND[60]=2; SDEF[60]=30;
+KIND[61]=7; SDEF[61]=2;
+KIND[62]=8; SDEF[62]=100;
+KIND[63]=3; SDEF[63]=6000;
+KIND[64]=6; SDEF[64]=-6;
+KIND[65]=9; SDEF[65]=0;
+KIND[66]=9; SDEF[66]=1;
+KIND[67]=1; SDEF[67]=1.5;
+KIND[68]=0; SDEF[68]=375;
+KIND[69]=2; SDEF[69]=35;
+KIND[70]=3; SDEF[70]=8000;
+KIND[71]=3; SDEF[71]=80;
+KIND[72]=4; SDEF[72]=100;
+KIND[73]=5; SDEF[73]=10;
+KIND[74]=6; SDEF[74]=-6;
+KIND[75]=2; SDEF[75]=30;
+KIND[76]=7; SDEF[76]=2;
+KIND[77]=8; SDEF[77]=100;
+KIND[78]=3; SDEF[78]=6000;
+KIND[79]=6; SDEF[79]=-6;
+KIND[80]=9; SDEF[80]=0;
+KIND[81]=9; SDEF[81]=1;
+KIND[82]=1; SDEF[82]=0.25;
+KIND[83]=0; SDEF[83]=375;
+KIND[84]=2; SDEF[84]=35;
+KIND[85]=3; SDEF[85]=8000;
+KIND[86]=3; SDEF[86]=80;
+KIND[87]=4; SDEF[87]=100;
+KIND[88]=5; SDEF[88]=30;
+KIND[89]=6; SDEF[89]=-6;
+KIND[90]=2; SDEF[90]=30;
+KIND[91]=7; SDEF[91]=2;
+KIND[92]=8; SDEF[92]=100;
+KIND[93]=3; SDEF[93]=6000;
+KIND[94]=6; SDEF[94]=-6;
+KIND[95]=9; SDEF[95]=0;
+KIND[96]=9; SDEF[96]=1;
+KIND[97]=1; SDEF[97]=2;
+KIND[98]=0; SDEF[98]=375;
+KIND[99]=2; SDEF[99]=35;
+KIND[100]=3; SDEF[100]=8000;
+KIND[101]=3; SDEF[101]=80;
+KIND[102]=4; SDEF[102]=100;
+KIND[103]=5; SDEF[103]=50;
+KIND[104]=6; SDEF[104]=-6;
+KIND[105]=2; SDEF[105]=30;
+KIND[106]=7; SDEF[106]=2;
+KIND[107]=8; SDEF[107]=100;
+KIND[108]=3; SDEF[108]=6000;
+KIND[109]=6; SDEF[109]=-6;
+KIND[110]=9; SDEF[110]=0;
+KIND[111]=9; SDEF[111]=1;
+KIND[112]=1; SDEF[112]=0.666667;
+KIND[113]=0; SDEF[113]=375;
+KIND[114]=2; SDEF[114]=35;
+KIND[115]=3; SDEF[115]=8000;
+KIND[116]=3; SDEF[116]=80;
+KIND[117]=4; SDEF[117]=100;
+KIND[118]=5; SDEF[118]=70;
+KIND[119]=6; SDEF[119]=-6;
+KIND[120]=2; SDEF[120]=30;
+KIND[121]=7; SDEF[121]=2;
+KIND[122]=8; SDEF[122]=100;
+KIND[123]=3; SDEF[123]=6000;
+KIND[124]=6; SDEF[124]=-6;
+KIND[125]=9; SDEF[125]=0;
+
+LB = 448; LL = LB + 192; LP = LL + 192; LS = LP + 192; CG = LS + 192;   // reverb lines
+PR = CG + 192;    // reverb per-channel fields (16 each)
+ERO = PR + 128;   // reverb tap offsets (18 each)
+DF = ERO + 144;   // delay per-channel fields (24 each)
+heap0 = 2048;
+
+// ================= memory =================
+sc = srate / 44100;
+SPREAD = 23;
+dlen = ceil(6 * srate) + 8;                         // 6 s max delay
+rlen = ceil(0.17 * srate) + 4;                      // ER buffer
+linemax = ceil((1617 + SPREAD) * 2 * sc) + 4;
+
+hp_ = heap0;
+c = 0;
+loop(8,
+  f = DF + c * 24; q = PR + c * 16;
+  f[0] = hp_; hp_ += dlen;
+  f[1] = hp_; hp_ += dlen;
+  q[9] = hp_; hp_ += rlen;
+  f[15] = 0; q[6] = 0; f[16] = 0;
+  c += 1;
+);
+i = 0;
+loop(192, LB[i] = hp_; hp_ += linemax; LL[i] = 1; LP[i] = 0; LS[i] = 0; CG[i] = 0; i += 1;);
+memset(heap0, 0, hp_ - heap0);
+freembuf(hp_);
+
+dpos = 0; bpos = 0; cur = 0; first = 1;
+tcoef = 1 - exp(-1 / (0.05 * srate));
+tiny = 0.000000000001;
+
+// ================= engine helpers =================
+function dclear(c) local(f)
+(
+  f = DF + c * 24;
+  memset(f[0], 0, dlen); memset(f[1], 0, dlen);
+  f[7] = 0; f[8] = 0; f[9] = 0; f[10] = 0;
+);
+
+function rclear(c) local(q, i)
+(
+  q = PR + c * 16;
+  memset(q[9], 0, rlen); q[8] = 0;
+  memset(LB[c * 24], 0, 24 * linemax);
+  i = c * 24;
+  loop(24, LS[i] = 0; LP[i] = 0; i += 1;);
+);
+
+function update() local(c, s, f, q, lv, pn, frz, sz, rt, gm, k, i, cc, L, act)
+(
+  stepb = max(slider(1), 1/16);
+  nch = max(1, min(8, floor(slider(2) + 0.5)));
+  gcoef = slider(3) > 0 ? 1 - exp(-3 / (slider(3) * 0.001 * srate)) : 1;
+  dryg = slider(4) > -60 ? 10 ^ (slider(4) / 20) : 0;
+  wetg = slider(5) > -60 ? 10 ^ (slider(5) / 20) : 0;
+
+  c = 0;
+  loop(8,
+    s = 6 + c * 15; f = DF + c * 24; q = PR + c * 16;
+    // delay
+    f[4] = slider(s + 3) / 100;
+    f[5] = 1 - exp(-2 * $pi * min(slider(s + 4), srate * 0.45) / srate);
+    f[6] = 1 - exp(-2 * $pi * min(slider(s + 5), srate * 0.45) / srate);
+    f[11] = slider(s + 6) / 100;
+    pn = slider(s + 7) / 100;
+    lv = slider(s + 8) > -60 ? 10 ^ (slider(s + 8) / 20) : 0;
+    f[12] = lv;
+    f[18] = min(1, 1 - pn);
+    f[19] = min(1, 1 + pn);
+    act = lv > 0;
+    (act && !f[15]) ? dclear(c);
+    f[15] = act;
+    f[14] = slider(s + 9) / 100;
+    // reverb
+    frz = slider(s + 14) > 0.5;
+    q[11] = frz;
+    rt = max(slider(s + 10), 0.1);
+    sz = slider(s + 11) / 100;
+    q[0] = frz ? 0 : exp(-2 * $pi * min(slider(s + 12), srate * 0.45) / srate);
+    q[5] = slider(s + 13) > -60 ? 10 ^ (slider(s + 13) / 20) : 0;
+    act = f[14] > 0;
+    (act && !q[6]) ? rclear(c);
+    q[6] = act;
+    k = 0;
+    loop(18, ERO[c * 18 + k] = max(1, floor(ERT[k] * sz * srate)); k += 1;);
+    gm = 10 ^ (-3 * floor(1356 * sc * sz) / (rt * srate));
+    q[1] = frz ? 0 : sqrt(1 - gm * gm) * 0.35;
+    cc = 0;
+    loop(2,
+      k = 0;
+      loop(12,
+        i = c * 24 + cc * 12 + k;
+        L = max(1, floor((TUNE[k] + cc * SPREAD) * sc * sz));
+        LL[i] = L;
+        LP[i] >= L ? (LP[i] = 0);
+        CG[i] = frz ? 1 : 10 ^ (-3 * L / (rt * srate));
+        k += 1;
+      );
+      cc += 1;
+    );
+    c += 1;
+  );
+);
+
+// ================= GUI helpers (GUI thread only) =================
+function ispow2(d) local(n)
+(
+  n = floor(d + 0.5);
+  d >= 1 && abs(d - n) < 0.001 && (n & (n - 1)) == 0;
+);
+
+function tonorm(k, v) local(a, b, i, bi, be, e)
+(
+  k == 1 ? (
+    bi = 0; be = 1000000; i = 0;
+    loop(NVC, e = abs(log(v / NV[i])); e < be ? (be = e; bi = i); i += 1;);
+    bi / (NVC - 1);
+  ) : (
+    a = KMIN[k]; b = KMAX[k];
+    KLOG[k] ? log(v / a) / log(b / a) : (v - a) / (b - a);
+  );
+);
+
+function fromnorm(k, n) local(a, b, v)
+(
+  n = min(max(n, 0), 1);
+  k == 1 ? (
+    v = NV[floor(n * (NVC - 1) + 0.5)];
+  ) : (
+    a = KMIN[k]; b = KMAX[k];
+    v = KLOG[k] ? a * (b / a) ^ n : a + n * (b - a);
+    (k == 2 || k == 3 || k == 4 || k == 5 || k == 8 || k == 10) ? (v = floor(v + 0.5));
+    k == 0 ? (v = v < 100 ? floor(v * 10 + 0.5) / 10 : floor(v + 0.5));
+    (k == 6 || k == 11) ? (v = floor(v * 10 + 0.5) / 10);
+    k == 7 ? (v = floor(v * 100 + 0.5) / 100);
+    v = min(max(v, a), b);
+  );
+  v;
+);
+
+function beatstr(v) local(d)
+(
+  d = 4 / v;
+  ispow2(d) ? sprintf(#uv, "1/%d", floor(d + 0.5)) : (
+    d = 6 / v;
+    ispow2(d) ? sprintf(#uv, "1/%d.", floor(d + 0.5)) : (
+      d = 8 / (3 * v);
+      ispow2(d) ? sprintf(#uv, "1/%dt", floor(d + 0.5)) : (
+        (v >= 4 && abs(v / 4 - floor(v / 4 + 0.5)) < 0.001) ?
+          sprintf(#uv, "%d/1", floor(v / 4 + 0.5)) : sprintf(#uv, "%.3f b", v);
+      );
+    );
+  );
+);
+
+function fmt(k, v)
+(
+  k == 0 ? (v < 100 ? sprintf(#uv, "%.1f ms", v) : sprintf(#uv, "%d ms", v));
+  k == 1 ? beatstr(v);
+  (k == 2 || k == 4 || k == 8) ? sprintf(#uv, "%d%%", v);
+  k == 3 ? (v >= 1000 ? sprintf(#uv, "%.1f kHz", v / 1000) : sprintf(#uv, "%d Hz", v));
+  k == 5 ? (v == 0 ? strcpy(#uv, "C") : (v < 0 ? sprintf(#uv, "%dL", -v) : sprintf(#uv, "%dR", v)));
+  k == 6 ? (v <= -60 ? strcpy(#uv, "off") : sprintf(#uv, "%.1f dB", v));
+  k == 7 ? sprintf(#uv, "%.2f s", v);
+  k == 10 ? sprintf(#uv, "%d", v);
+  k == 11 ? sprintf(#uv, "%.1f ms", v);
+);
+
+function setp(idx, v)
+(
+  slider(idx) = v;
+  slider_automate(slider(idx));
+  sliderchange(slider(idx));
+  update();
+);
+
+function bar(idx, x, y, w, h, lab) local(k, v, n, tw, th, vw, cx, px)
+(
+  k = KIND[idx]; v = slider(idx);
+  (mouse_x >= x && mouse_x < x + w && mouse_y >= y && mouse_y < y + h) ? (uhov = idx; uhx = x; uhw = w);
+  gfx_setfont(2);
+  idx == uedit ? (
+    gfx_set(1, 1, 1, 1); gfx_rect(x, y, w, h, 1);
+    gfx_set(0, 0, 0, 1); gfx_rect(x, y, w, h, 0);
+    gfx_rect(x + 1, y + 1, w - 2, h - 2, 0);
+    sprintf(#ued, "%s_", #eb);
+  ) : (
+    n = tonorm(k, v);
+    gfx_set(0.80, 0.80, 0.78, 1);
+    (k == 4 || k == 5) ? (
+      cx = x + 1 + (w - 2) * 0.5; px = x + 1 + (w - 2) * n;
+      gfx_rect(min(cx, px), y + 1, max(abs(px - cx), 1), h - 2, 1);
+    ) : (
+      gfx_rect(x + 1, y + 1, max((w - 2) * n, 0), h - 2, 1);
+    );
+    gfx_set(0, 0, 0, 1); gfx_rect(x, y, w, h, 0);
+    fmt(k, v);
+    strcpy(#ued, #uv);
+  );
+  gfx_measurestr(#ued, vw, th);
+  gfx_measurestr(lab, tw, th);
+  // drop the label if it would collide with the value
+  tw + vw + 14 <= w ? (
+    gfx_x = x + 5; gfx_y = y + (h - th) / 2;
+    gfx_drawstr(lab);
+  );
+  gfx_x = x + w - vw - 5; gfx_y = y + (h - th) / 2;
+  gfx_drawstr(#ued);
+);
+
+function btn(idx, x, y, w, h, lab) local(tw, th)
+(
+  (mouse_x >= x && mouse_x < x + w && mouse_y >= y && mouse_y < y + h) ? (uhov = idx; uhx = x; uhw = w);
+  gfx_set(0, 0, 0, 1);
+  slider(idx) > 0.5 ? (gfx_rect(x, y, w, h, 1); gfx_set(1, 1, 1, 1);) : gfx_rect(x, y, w, h, 0);
+  gfx_setfont(3);
+  gfx_measurestr(lab, tw, th);
+  gfx_x = x + (w - tw) / 2; gfx_y = y + (h - th) / 2;
+  gfx_drawstr(lab);
+);
+
+function commit() local(k, v, a, b, ok)
+(
+  k = KIND[uedit]; ok = 0; a = 0; b = 0; v = 0;
+  k == 1 ? (
+    (match("%d/%dt", #eb, a, b) && b > 0) ? (v = 4 * a / b * 2 / 3; ok = 1;) : (
+      (match("%d/%d.", #eb, a, b) && b > 0) ? (v = 4 * a / b * 1.5; ok = 1;) : (
+        (match("%d/%d", #eb, a, b) && b > 0) ? (v = 4 * a / b; ok = 1;) : (
+          match("%f", #eb, v) ? (ok = 1);
+        );
+      );
+    );
+  ) : (
+    k == 3 ? (
+      (match("%fk", #eb, v) || match("%fK", #eb, v)) ? (v *= 1000; ok = 1;) : (
+        match("%f", #eb, v) ? (ok = 1);
+      );
+    ) : (
+      (k == 6 && (stricmp(#eb, "off") == 0 || stricmp(#eb, "-inf") == 0)) ? (v = -60; ok = 1;) : (
+        match("%f", #eb, v) ? (ok = 1);
+      );
+    );
+  );
+  ok ? setp(uedit, min(max(v, KMIN[k]), KMAX[k]));
+);
+
+strcpy(120, "Step"); strcpy(121, "Channels"); strcpy(122, "Fade"); strcpy(123, "Dry"); strcpy(124, "Wet");
+strcpy(140, "Time"); strcpy(141, "Feedback"); strcpy(142, "Lowpass"); strcpy(143, "Highpass");
+strcpy(144, "Width"); strcpy(145, "Pan"); strcpy(146, "Level"); strcpy(147, "Reverb");
+strcpy(148, "Decay"); strcpy(149, "Size"); strcpy(150, "Damping"); strcpy(151, "Early");
+strcpy(152, "SYNC"); strcpy(153, "FREEZE");
+uedit = 0; udrag = 0; ufsz = 0; ulast_l = 0; ulast_r = 0; ulastc = 0; ulastt = 0;
+strcpy(#eb, "");
+
+update();
+
+@slider
+update();
+
+@block
+bpm = tempo > 0 ? tempo : 120;
+binc = bpm / (60 * srate);
+(play_state & 1) ? (bpos = beat_position);
+c = 0;
+loop(8,
+  s = 6 + c * 15; f = DF + c * 24;
+  dt = slider(s) > 0.5 ? slider(s + 1) * 60 / bpm * srate : slider(s + 2) * 0.001 * srate;
+  f[3] = min(max(dt, 1), dlen - 4);
+  first ? (f[2] = f[3]);
+  c += 1;
+);
+first = 0;
+
+@sample
+inL = spl0; inR = spl1;
+
+// round-robin sequencer
+bpos += binc;
+sq = floor(bpos / stepb);
+cur = sq - floor(sq / nch) * nch;
+
+sumL = 0; sumR = 0;
+c = 0;
+loop(8,
+  f = DF + c * 24;
+  g = f[16];
+  g += ((c == cur) - g) * gcoef;
+  g < 0.000001 ? (g = 0);
+  f[16] = g;
+
+  f[15] ? (
+    xL = inL * g; xR = inR * g;
+
+    // delay read (smoothed time, linear interpolation)
+    ds = f[2] + (f[3] - f[2]) * tcoef; f[2] = ds;
+    rp = dpos - ds; rp < 0 ? (rp += dlen);
+    i0 = floor(rp); fr = rp - i0;
+    i1 = i0 + 1; i1 >= dlen ? (i1 = 0);
+    bL = f[0]; bR = f[1];
+    yL = bL[i0] + (bL[i1] - bL[i0]) * fr;
+    yR = bR[i0] + (bR[i1] - bR[i0]) * fr;
+
+    // lowpass then highpass (in the feedback path)
+    s1 = f[7] + f[5] * (yL - f[7]); f[7] = s1;
+    s2 = f[8] + f[5] * (yR - f[8]); f[8] = s2;
+    s3 = f[9] + f[6] * (s1 - f[9]); f[9] = s3;
+    s4 = f[10] + f[6] * (s2 - f[10]); f[10] = s4;
+    oL = s1 - s3; oR = s2 - s4;
+
+    // width
+    mm = (oL + oR) * 0.5; sd = (oL - oR) * 0.5 * f[11];
+    oL = mm + sd; oR = mm - sd;
+
+    // pan (inside the loop, before the reverb)
+    oL *= f[18]; oR *= f[19];
+
+    // reverb
+    q = PR + c * 16;
+    q[6] ? (
+      rb = q[9]; rw = q[8];
+      rb[rw] = q[11] ? 0 : (oL + oR) * 0.5;
+      eaL = 0; eaR = 0; k = 0; o = c * 18;
+      loop(18,
+        t = rw - ERO[o + k]; t < 0 ? (t += rlen);
+        (k & 1) ? (eaR += rb[t] * ERG[k]) : (eaL += rb[t] * ERG[k]);
+        k += 1;
+      );
+      t = rw - ERO[o + 17]; t < 0 ? (t += rlen);
+      x = rb[t] * q[1];
+      rw += 1; rw >= rlen ? (rw = 0);
+      q[8] = rw;
+
+      d = q[0]; d1 = 1 - d;
+      cc = 0;
+      loop(2,
+        i = c * 24 + cc * 12;
+        acc = 0;
+        loop(8,
+          bb = LB[i]; p = LP[i];
+          y = bb[p];
+          flt = y * d1 + LS[i] * d;
+          abs(flt) < tiny ? (flt = 0);
+          LS[i] = flt;
+          bb[p] = x + flt * CG[i];
+          p += 1; p >= LL[i] ? (p = 0);
+          LP[i] = p;
+          acc += y;
+          i += 1;
+        );
+        loop(4,
+          bb = LB[i]; p = LP[i];
+          dd = bb[p];
+          v = acc + 0.5 * dd;
+          acc = dd - 0.5 * v;
+          bb[p] = v;
+          p += 1; p >= LL[i] ? (p = 0);
+          LP[i] = p;
+          i += 1;
+        );
+        cc == 0 ? (lateL = acc) : (lateR = acc);
+        cc += 1;
+      );
+      mx = f[14];
+      oL = oL * (1 - mx) + (lateL + eaL * q[5]) * mx;
+      oR = oR * (1 - mx) + (lateR + eaR * q[5]) * mx;
+    );
+
+    // feedback: filtered + widened + reverbed + panned signal goes back in.
+    // soft saturation keeps the loop from running away at high feedback
+    fbL = oL * f[4]; fbR = oR * f[4];
+    fbL = min(max(fbL, -3), 3); fbR = min(max(fbR, -3), 3);
+    fbL = fbL * (27 + fbL * fbL) / (27 + 9 * fbL * fbL);
+    fbR = fbR * (27 + fbR * fbR) / (27 + 9 * fbR * fbR);
+    wL = xL + fbL; wR = xR + fbR;
+    abs(wL) < tiny ? (wL = 0);
+    abs(wR) < tiny ? (wR = 0);
+    bL[dpos] = wL; bR[dpos] = wR;
+
+    sumL += oL * f[12];
+    sumR += oR * f[12];
+  );
+  c += 1;
+);
+dpos += 1; dpos >= dlen ? (dpos = 0);
+
+spl0 = inL * dryg + sumL * wetg;
+spl1 = inR * dryg + sumR * wetg;
+
+@gfx 1040 320
+upad = 6;
+ucw = floor((gfx_w - upad * 2) / 8);
+// everything scales from the row height
+urh = max(floor((gfx_h - 16) / 16.6), 14);
+ubh = urh - 2;
+ubw = ucw - 8;
+utop = urh * 2 + 18;
+uhh = ubh + 2;          // column header height
+
+// fonts follow the bar height (rebuilt only when the size changes)
+usz = max(floor(ubh * 0.78), 10);
+usz != ufsz ? (
+  gfx_setfont(1, "Arial", floor(usz * 1.15), 'b');
+  gfx_setfont(2, "Arial", usz);
+  gfx_setfont(3, "Arial", floor(usz * 0.9), 'b');
+  gfx_setfont(4, "Arial", max(floor(usz * 0.85), 9));
+  ufsz = usz;
+);
+
+gfx_set(0.95, 0.95, 0.93, 1); gfx_rect(0, 0, gfx_w, gfx_h);
+gfx_set(0, 0, 0, 1);
+gfx_setfont(1);
+gfx_measurestr("OctoDelay", utw, uth);
+gfx_x = upad; gfx_y = 4; gfx_drawstr("OctoDelay");
+gfx_setfont(4);
+gfx_set(0.4, 0.4, 0.4, 1);
+gfx_x = upad + utw + 16; gfx_y = 4 + (uth - gfx_texth) / 2;
+gfx_drawstr("click: set    shift-drag: fine    wheel: step    double-click: type value    alt-click: default");
+
+uhov = 0;
+
+// global row
+ugy = 8 + uth;
+ugw = floor((gfx_w - upad * 2) / 5);
+uj = 0;
+loop(5, bar(1 + uj, upad + uj * ugw, ugy, ugw - 6, ubh, 120 + uj); uj += 1;);
+utop = ugy + urh + 6;
+
+// channel columns
+uc = 0;
+loop(8,
+  ux = upad + uc * ucw;
+  us = 6 + uc * 15;
+  uy = utop + uhh + 3;
+  uyb = uy + 12 * urh + 6;
+
+  gfx_set(0, 0, 0, uc < nch ? 1 : 0.4);
+  gfx_rect(ux, utop, ucw - 4, uyb + ubh + 3 - utop, 0);
+  uc == cur ? (
+    gfx_rect(ux, utop, ucw - 4, uhh, 1);
+    gfx_set(1, 1, 1, 1);
+  );
+  gfx_setfont(1);
+  sprintf(#uh, slider(us + 8) > -60 ? "Ch %d" : "Ch %d (off)", uc + 1);
+  gfx_x = ux + 5; gfx_y = utop + (uhh - gfx_texth) / 2;
+  gfx_drawstr(#uh);
+
+  bar(slider(us) > 0.5 ? us + 1 : us + 2, ux + 2, uy, ubw, ubh, 140);
+  uj = 0; loop(6, bar(us + 3 + uj, ux + 2, uy + (1 + uj) * urh, ubw, ubh, 141 + uj); uj += 1;);
+  gfx_set(0, 0, 0, 0.5);
+  gfx_line(ux + 2, uy + 7 * urh + 2, ux + 2 + ubw, uy + 7 * urh + 2);
+  uj = 0; loop(5, bar(us + 9 + uj, ux + 2, uy + 7 * urh + 6 + uj * urh, ubw, ubh, 147 + uj); uj += 1;);
+  btn(us, ux + 2, uyb, floor(ubw / 2) - 2, ubh, 152);
+  btn(us + 14, ux + 2 + floor(ubw / 2) + 2, uyb, ubw - floor(ubw / 2) - 2, ubh, 153);
+  uc += 1;
+);
+
+// ---- mouse ----
+ulmb = mouse_cap & 1; urmb = mouse_cap & 2;
+upress = ulmb && !ulast_l; urpress = urmb && !ulast_r;
+
+((upress || urpress) && uedit && uhov != uedit) ? (uedit = 0);
+
+(upress && uhov && uhov != uedit) ? (
+  uk = KIND[uhov];
+  (mouse_cap & 16) ? (
+    // alt-click: default
+    setp(uhov, SDEF[uhov]);
+    udrag = 0; ulastc = 0;
+  ) : (
+    uk == 9 ? (
+      setp(uhov, slider(uhov) > 0.5 ? 0 : 1);
+      udrag = 0;
+    ) : (
+      unow = time_precise();
+      (uhov == ulastc && unow - ulastt < 0.3) ? (
+        // double-click: undo the first click's jump, then type a value
+        setp(uhov, uprev);
+        uedit = uhov; strcpy(#eb, "");
+        udrag = 0; ulastc = 0;
+      ) : (
+        uprev = slider(uhov);
+        udrag = uhov; udx = uhx; udw = uhw;
+        udsh = mouse_cap & 8;
+        udsh ? (
+          udax = mouse_x; udan = tonorm(uk, slider(uhov));
+        ) : (
+          setp(uhov, fromnorm(uk, (mouse_x - udx) / max(udw, 20)));
+        );
+        ulastc = uhov; ulastt = unow;
+      );
+    );
+  );
+);
+
+(urpress && uhov && KIND[uhov] != 9) ? (uedit = uhov; strcpy(#eb, ""); udrag = 0;);
+
+(ulmb && udrag) ? (
+  uk = KIND[udrag];
+  (mouse_cap & 8) ? (
+    // shift: fine, relative to where shift was pressed
+    !udsh ? (udax = mouse_x; udan = tonorm(uk, slider(udrag)); udsh = 1;);
+    unv = fromnorm(uk, udan + (mouse_x - udax) / max(udw, 20) * 0.1);
+  ) : (
+    udsh = 0;
+    unv = fromnorm(uk, (mouse_x - udx) / max(udw, 20));
+  );
+  unv != slider(udrag) ? setp(udrag, unv);
+);
+!ulmb ? (udrag = 0);
+ulast_l = ulmb; ulast_r = urmb;
+
+(mouse_wheel != 0 && uhov && !uedit) ? (
+  uk = KIND[uhov];
+  uk != 9 ? (
+    uk == 1 ?
+      setp(uhov, fromnorm(1, tonorm(1, slider(uhov)) + (mouse_wheel > 0 ? 1 : -1) / (NVC - 1))) :
+      setp(uhov, fromnorm(uk, tonorm(uk, slider(uhov)) + (mouse_wheel / 120) * ((mouse_cap & 8) ? 0.002 : 0.02)));
+  );
+);
+mouse_wheel = 0;
+
+// ---- keyboard entry ----
+uedit ? (
+  loop(32,
+    uch = gfx_getchar();
+    uch > 0 ? (
+      uch == 13 ? (commit(); uedit = 0;) : (
+        uch == 27 ? (uedit = 0) : (
+          uch == 8 ? (strlen(#eb) > 0 ? str_delsub(#eb, strlen(#eb) - 1, 1)) : (
+            (uch >= 32 && uch < 127 && strlen(#eb) < 16) ? (
+              strcpy(#ut, #eb);
+              sprintf(#eb, "%s%c", #ut, uch);
+            );
+          );
+        );
+      );
+    );
+  );
+);
