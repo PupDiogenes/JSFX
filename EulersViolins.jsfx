@@ -1,0 +1,445 @@
+desc:EulersViolins (bowed-string physical model)
+//author: PupDiogenes & Claude
+//tags: instrument synthesis physical-modelling strings violin viola cello bass
+//
+// Bowed-string waveguide synthesis. Each instrument has four real strings.
+// The bow is a nonlinear friction junction (hyperbolic friction law with
+// stick/slip hysteresis, McIntyre-Schumacher-Woodhouse 1983 / Woodhouse 2003)
+// solved every sample. The strings share a bridge, so open strings ring
+// sympathetically, and the bridge drives a modal body (signature modes +
+// bridge hill). The Instrument slider morphs continuously from double bass
+// to violin; in-between settings are scaled fictional instruments in the
+// spirit of Hutchins' violin octet. Out-of-range notes are allowed.
+
+slider1:3<0,3,0.01>Instrument (0 Bass, 1 Cello, 2 Viola, 3 Violin)
+slider2:0<0,1,1{Legato solo (slurs),Double stops (poly)}>Play Mode
+slider3:1<0,4,1{Note velocity,CC1 Mod Wheel,CC2 Breath,CC11 Expression,Channel Aftertouch}>Dynamics Control
+slider4:0.5<0,1,0.01>Bow Pressure
+slider5:0.5<0,1,0.01>Bow Position (0 tasto, 1 ponticello)
+slider6:0.5<0,1,0.01>Attack Bite
+slider7:4<0,10,0.1>Bow Length (s, 0 = endless)
+slider8:0.5<0,1,0.01>Vibrato Depth
+slider9:1<0.5,1.5,0.01>Vibrato Speed
+slider10:0.25<0,1,0.01>Vibrato Delay (s)
+slider11:0.3<0,1,0.01>Shift Portamento
+slider12:0.3<0,1,0.01>Rosin Noise
+slider13:0.5<0,1,0.01>Sympathetic Strings
+slider14:0.4<0,1,0.01>Release Ring
+slider15:0.5<0,1,0.01>Brightness
+slider16:0.6<0,1,0.01>Body Resonance
+slider17:0.6<0,1,0.01>Stereo Width
+slider18:2<0,12,1>Pitch Bend Range (semitones)
+slider19:440<415,466,0.1>Tune A4 (Hz)
+slider20:0<-24,12,0.1>Master (dB)
+
+in_pin:none
+out_pin:left
+out_pin:right
+
+@init
+ext_noinit = 1;              // keep strings ringing across transport start
+NB = 32768;                 // delay line length (each line is stored mirrored: 2*NB)
+PMAX = NB - 8;
+STRIDE = 64;
+ST = 16*NB;                 // 8 lines * 2*NB
+S0 = ST; S1 = ST + STRIDE; S2 = ST + 2*STRIDE; S3 = ST + 3*STRIDE;
+L0B = 0;    L0N = 2*NB;  L1B = 4*NB;  L1N = 6*NB;
+L2B = 8*NB; L2N = 10*NB; L3B = 12*NB; L3N = 14*NB;
+TB = ST + 4*STRIDE;
+TB_OPEN = TB; TB_BODY = TB + 16; TB_HILL = TB + 20; TB_VR = TB + 24; TB_VD = TB + 28;
+TB_TS = TB + 32; TB_TO = TB + 36; TB_ATK = TB + 40; TB_DIR = TB + 44; TB_GT = TB + 48;
+NM = 40;
+MREF = TB + 64;             // reference body modes (violin): f, Q, gain
+BM = MREF + 3*NM + 8;       // runtime modes, stride 8: b1 b2 g y1 y2 gainL gainR
+QO = BM + 8*NM + 16; QA = QO + 1024; QB = QA + 1024; QC = QB + 1024;
+HSN = QC + 1024; HSV = HSN + 40;
+memset(0, 0, HSV + 40);
+
+K12 = 0.05776226504666211;  // ln(2)/12
+TWOPI = 6.283185307179586;
+
+function coef(t) ( 1 - exp(-1/(t*srate)) );
+function set4(p, a, b, c, d) ( p[0] = a; p[1] = b; p[2] = c; p[3] = d; );
+function hsh(i, k) local(x) ( x = sin(i*12.9898 + k*78.233)*43758.5453; x - floor(x) );
+function lvl(v) ( (v/127)^0.85 );
+function sclip(x) local(a, d) ( a = abs(x); a > 0.8 ? ( d = a - 0.8; x = sign(x)*(0.8 + d/(1 + 5*d)); ); x );
+
+// anchors: 0 double bass, 1 cello, 2 viola, 3 violin
+set4(TB_OPEN,      28, 33, 38, 43);   // E1 A1 D2 G2
+set4(TB_OPEN + 4,  36, 43, 50, 57);   // C2 G2 D3 A3
+set4(TB_OPEN + 8,  48, 55, 62, 69);   // C3 G3 D4 A4
+set4(TB_OPEN + 12, 55, 62, 69, 76);   // G3 D4 A4 E5
+set4(TB_BODY, 0.23, 0.40, 0.84, 1);   // body mode scaling vs violin
+set4(TB_HILL, 0.45, 0.60, 0.90, 1);   // bridge hill scaling
+set4(TB_VR, 4.8, 5.3, 5.7, 6.0);      // vibrato rate (Hz)
+set4(TB_VD, 16, 20, 22, 24);          // vibrato extent (cents) at default depth
+set4(TB_TS, 2.0, 1.6, 1.2, 1.0);      // stopped-string T60 (s)
+set4(TB_TO, 4.0, 3.5, 3.0, 2.5);      // open-string T60 (s)
+set4(TB_ATK, 1.8, 1.4, 1.1, 1.0);     // attack time scaling
+set4(TB_DIR, 0.07, 0.05, 0.035, 0.03);  // bow change time (s)
+set4(TB_GT, 2.7, 1.6, 0.6, 1.1);             // loudness trim (dB)
+
+function setm(i, f, q, g) ( MREF[i*3] = f; MREF[i*3 + 1] = q; MREF[i*3 + 2] = g; );
+// violin signature modes: A0, CBR, B1-, B1+, then lower-mid plate modes
+setm(0, 275, 12, 0.60); setm(1, 405, 20, 0.20); setm(2, 470, 16, 1.00); setm(3, 545, 16, 0.90);
+setm(4, 650, 20, 0.45); setm(5, 760, 18, 0.40); setm(6, 880, 20, 0.55); setm(7, 1020, 18, 0.45);
+setm(8, 1150, 20, 0.40); setm(9, 1300, 20, 0.35);
+mi = 10;
+loop(NM - 10,
+  setm(mi, 1400*pow(9000/1400, (mi - 10)/(NM - 11))*(0.94 + 0.12*hsh(mi, 1)), 15 + 20*hsh(mi, 2), 0.5 + 0.5*hsh(mi, 3));
+  mi += 1;
+);
+
+function ai(tab) local(i, t) ( i = floor(morph); i > 2 ? i = 2; t = morph - i; tab[i] + (tab[i + 1] - tab[i])*t );
+function al(tab) local(i, t) ( i = floor(morph); i > 2 ? i = 2; t = morph - i; exp(log(tab[i]) + (log(tab[i + 1]) - log(tab[i]))*t) );
+
+function body_update() local(m, f, q, g, r, w, p, e, fh, gl, gr, mid, sd, qsc, bgm) (
+  fh = 2400*hs;
+  qsc = 0.5 + body;
+  bgm = 0.35 + 0.9*body;
+  m = 0;
+  loop(NM,
+    p = BM + m*8;
+    f = MREF[m*3]*(m < 10 ? bs : pow(bs, 0.75));
+    q = MREF[m*3 + 1]*qsc;
+    g = MREF[m*3 + 2]*bgm;
+    m >= 10 ? ( e = f/fh - fh/f; g *= 1/sqrt(1 + 2.56*e*e)/(1 + sqr(f/(2*fh))); );
+    m < 10 ? (
+      gl = g*(0.85 + 0.3*hsh(m, 5)); gr = g*(0.85 + 0.3*hsh(m, 6));
+    ) : (
+      gl = g*(0.4 + 0.6*hsh(m, 7))*(hsh(m, 4) < 0.5 ? -1 : 1);
+      gr = g*(0.4 + 0.6*hsh(m, 9))*(hsh(m, 8) < 0.5 ? -1 : 1);
+    );
+    mid = 0.5*(gl + gr); sd = 0.5*(gl - gr);
+    f < 0.45*srate ? (
+      w = TWOPI*f/srate; r = exp(-3.141592653589793*f/(q*srate));
+      p[0] = 2*r*cos(w); p[1] = -r*r; p[2] = 0.5*(1 - r*r);
+      p[5] = mid + width*sd; p[6] = mid - width*sd;
+    ) : (
+      p[0] = 0; p[1] = 0; p[2] = 0; p[5] = 0; p[6] = 0;
+    );
+    m += 1;
+  );
+  hpc = 1 - exp(-TWOPI*0.7*275*bs/srate);
+  lpc = 1 - exp(-TWOPI*min(4500*hs, 0.4*srate)/srate);
+  dg = 0.25*(1.4 - body);
+);
+
+function inst_update() local(j, i, t, S) (
+  i = floor(morph); i > 2 ? i = 2; t = morph - i;
+  j = 0;
+  loop(4,
+    S = ST + j*STRIDE;
+    S[0] = TB_OPEN[i*4 + j] + (TB_OPEN[i*4 + 4 + j] - TB_OPEN[i*4 + j])*t;
+    S[4] < 0.5 ? S[2] = S[0];
+    S[1] <= 0 ? S[1] = S[0];
+    j += 1;
+  );
+  bs = al(TB_BODY); hs = al(TB_HILL); vrate = ai(TB_VR); vdep = ai(TB_VD);
+  tstop = al(TB_TS); topen = al(TB_TO); atks = ai(TB_ATK); dirc = coef(ai(TB_DIR)); gtr = ai(TB_GT);
+  fref = tune*exp(K12*(S1[0] - 69));
+  trel = 0.05*pow(tstop/0.05, ring);
+  outg = 0.315*exp(0.11512925*(master + gtr));
+  body_update();
+);
+
+function bowlen_s() ( bowlen > 0.05 ? bowlen*srate*(0.85 + 0.3*rand(1)) : 100000000000 );
+
+// per-string coefficients (called per block and on note events)
+function str_params(S) local(f0, T, Lv, vb, be, H, fc, a, w) (
+  f0 = tune*exp(K12*(S[2] - 69));
+  T = S[34] > 0.5 ? (S[4] > 0.5 ? trel : max(trel, topen*ring)) : (S[4] > 0.5 ? tstop : topen);
+  T *= pow(fref/f0, 0.35);
+  T < 0.02 ? T = 0.02;
+  S[17] = min(0.9999, exp(-6.907755/(T*f0))/(1 - kap));
+  H = 10*pow(9, bright)*(S[4] > 0.5 ? 0.8 : 1);
+  fc = H*f0; fc > 0.3*srate ? fc = 0.3*srate;
+  a = exp(-TWOPI*fc/srate);
+  S[18] = a;
+  w = TWOPI*f0/srate;
+  S[19] = atan2(a*sin(w), 1 - a*cos(w))/w;
+  S[29] = S[4] > 0.5 ? 0.9995 : 1;
+  Lv = (dsrc > 0 && ccok) ? ccl : S[27];
+  // the bow stays at a fixed distance from the bridge, so in higher positions
+  // (shorter vibrating length) the relative bow position grows
+  be = beta0*(1.15 - 0.3*Lv)*exp(K12*(S[2] - S[0]));
+  be = min(0.3, max(0.02, be));
+  S[30] = be;
+  S[32] > 0.5 ? (
+    vb = 0.035*exp(2.995732*Lv)*(1 + 0.03*S[31]);
+    S[7] = vb;
+    S[10] = pr*vb/(0.5*be)*pow(0.1/be, 0.25);
+  );
+);
+
+function release_str(S) (
+  S[10] = 0; S[32] = 0; S[11] = coef(0.015); S[24] = -1;
+  S[34] = 1; S[23] = (0.03 + 2*trel)*srate;
+  str_params(S);
+);
+
+function attack(c, nn, v) local(S, vn) (
+  S = ST + c*STRIDE; vn = v/127;
+  S0[32] + S1[32] + S2[32] + S3[32] < 0.5 ? vt = 0;
+  S[24] = nn; S[28] = v; S[27] = lvl(v);
+  S[2] = nn; S[3] = coef(0.002);
+  S[4] = abs(nn - S[0]) < 0.05 ? 0 : 1; S[5] = S[4];
+  S[6] = 0; S[8] = coef(max(0.006, (0.11 - 0.095*att*vn)*atks));
+  S[9] = 0; S[11] = coef(0.004);
+  S[14] = 1.5 + 1.6*att*vn*vn;
+  S[13] = bowdir; S[12] = bowdir; bowdir = -bowdir;
+  S[21] = 0; S[22] = bowlen_s();
+  S[23] = 0; S[34] = 0; S[32] = 1; S[15] = 0; S[33] = agec; agec += 1;
+  idle = 0;
+  str_params(S);
+);
+
+function slur_same(S, nn, v) local(iv, t) (
+  iv = abs(nn - S[2]);
+  t = iv > 2.5 ? port*(0.06 + 0.015*iv) : 0;   // audible shift slide (total time)
+  t < 0.006 ? t = 0.006;                         // plain finger change
+  S[3] = coef(0.25*t);
+  S[2] = nn; S[24] = nn; S[28] = v; S[27] = lvl(v);
+  S[4] = abs(nn - S[0]) < 0.05 ? 0 : 1; S[5] = S[4];
+  S[8] = coef(0.05);
+  S[14] += 0.1*att*v/127;
+  str_params(S);
+);
+
+function cross(O, c, nn, v) local(S) (
+  S = ST + c*STRIDE;
+  S[6] = O[6]; S[12] = O[12]; S[13] = O[13]; S[21] = O[21]; S[22] = O[22];
+  S[9] = 0; S[11] = coef(0.006); S[8] = coef(0.05);
+  S[14] = 1.0 + 0.15*att*v/127;
+  S[2] = nn; S[3] = coef(0.002); S[24] = nn; S[28] = v; S[27] = lvl(v);
+  S[4] = abs(nn - S[0]) < 0.05 ? 0 : 1; S[5] = S[4];
+  S[23] = 0; S[34] = 0; S[32] = 1; S[15] = 0; S[33] = agec; agec += 1;
+  release_str(O);
+  str_params(S);
+);
+
+// highest string whose open pitch is at or below the note (first position);
+// an open-string pitch is played stopped on the next string down when vibrato is on
+function choose_str(nn) local(i, c, S) (
+  c = -1; i = 3;
+  while (c < 0 && i >= 0) ( S = ST + i*STRIDE; nn >= S[0] - 0.01 ? c = i; i -= 1; );
+  c < 0 ? c = 0;
+  (c > 0 && vdepth > 0.05) ? ( S = ST + c*STRIDE; abs(nn - S[0]) < 0.05 ? c -= 1; );
+  c;
+);
+
+function stack_remove(nn) local(i, j) (
+  i = 0;
+  while (i < hn) (
+    HSN[i] == nn ? (
+      j = i; while (j < hn - 1) ( HSN[j] = HSN[j + 1]; HSV[j] = HSV[j + 1]; j += 1; );
+      hn -= 1;
+    ) : i += 1;
+  );
+);
+function stack_push(nn, v) ( stack_remove(nn); hn > 31 ? stack_remove(HSN[0]); HSN[hn] = nn; HSV[hn] = v; hn += 1; );
+
+function all_off() local(j, S) (
+  j = 0; loop(4, S = ST + j*STRIDE; S[32] > 0.5 ? release_str(S); j += 1;);
+  hn = 0; curS = -1; curN = -1;
+);
+
+function poly_on(nn, v) local(c, i, b, S, ba) (
+  i = 0; loop(4, S = ST + i*STRIDE; (S[32] > 0.5 && S[24] == nn) ? release_str(S); i += 1;);
+  c = choose_str(nn); b = -1;
+  i = c; while (b < 0 && i >= 0) ( S = ST + i*STRIDE; S[32] < 0.5 ? b = i; i -= 1; );
+  i = c + 1; while (b < 0 && i <= 3) ( S = ST + i*STRIDE; S[32] < 0.5 ? b = i; i += 1; );
+  b < 0 ? ( ba = 1000000000; i = 0; loop(4, S = ST + i*STRIDE; S[33] < ba ? ( ba = S[33]; b = i; ); i += 1;); );
+  attack(b, nn, v);
+);
+
+function note_on(nn, v) local(c, O) (
+  idle = 0;
+  pmode < 0.5 ? (
+    stack_push(nn, v);
+    c = choose_str(nn);
+    curS >= 0 ? (
+      O = ST + curS*STRIDE;
+      c == curS ? slur_same(O, nn, v) : cross(O, c, nn, v);
+    ) : attack(c, nn, v);
+    curS = c; curN = nn;
+  ) : poly_on(nn, v);
+);
+
+function note_off(nn) local(c, O, n2, v2) (
+  pmode < 0.5 ? (
+    stack_remove(nn);
+    (curS >= 0 && nn == curN) ? (
+      O = ST + curS*STRIDE;
+      hn > 0 ? (
+        n2 = HSN[hn - 1]; v2 = HSV[hn - 1];
+        c = choose_str(n2);
+        c == curS ? slur_same(O, n2, v2) : cross(O, c, n2, v2);
+        curS = c; curN = n2;
+      ) : (
+        release_str(O); curS = -1; curN = -1;
+      );
+    );
+  ) : (
+    c = 0; loop(4, O = ST + c*STRIDE; (O[32] > 0.5 && O[24] == nn) ? release_str(O); c += 1;);
+  );
+);
+
+function handle(m1, m2, m3) local(stat) (
+  stat = m1 & 240;
+  (stat == 144 && m3 > 0) ? note_on(m2, m3) :
+  (stat == 128 || stat == 144) ? note_off(m2) :
+  stat == 176 ? (
+    ((m2 == 1 && dsrc == 1) || (m2 == 2 && dsrc == 2) || (m2 == 11 && dsrc == 3)) ? (
+      ccv = m3/127; ccok < 0.5 ? ccl = 0.03 + 0.97*ccv; ccok = 1;
+    );
+    (m2 == 120 || m2 == 123) ? all_off();
+  ) :
+  stat == 208 ? (
+    dsrc == 4 ? ( ccv = m2/127; ccok < 0.5 ? ccl = 0.03 + 0.97*ccv; ccok = 1; ) : atv = m2/127;
+  ) :
+  stat == 224 ? ( bendt = (m3*128 + m2 - 8192)/8192*bendr; );
+);
+
+function block_str(S) (
+  S[34] > 0.5 ? (
+    S[23] -= samplesblock;
+    S[23] <= 0 ? ( S[34] = 0; S[4] = 0; S[5] = 0; S[2] = S[0]; S[3] = coef(0.004); );
+  );
+  S[32] > 0.5 ? (
+    nbow += 1; S[5] > 0.5 ? nfing += 1;
+    S[21] += samplesblock;
+    S[21] >= S[22] ? ( S[13] = -S[13]; S[21] = 0; S[22] = bowlen_s(); S[14] += 0.8; );
+    S[31] = 0.95*S[31] + 0.3*(rand(2) - 1);
+  );
+  str_params(S);
+);
+
+// Each string is two delay lines (bow-bridge and bow-finger round trips) that
+// meet at the bow friction junction. Per sample: tread() reads all strings,
+// then the bridge scattering sum is formed, then tbow() runs each junction.
+function tread(S, LB, LN) local(nt, P, D, i, f, j, fm, fp, fq) (
+  S[1] += (S[2] - S[1])*S[3];
+  nt = S[1] + bendv + S[5]*vibv;
+  P = pk*exp(-K12*nt) - S[19];
+  P < 4 ? P = 4 : (P > PMAX ? P = PMAX);
+  S[20] += (S[30] - S[20])*0.0005;
+  D = S[20]*P; D < 2 ? D = 2;
+  i = floor(D); f = D - i; fm = f - 1; fp = f + 1; fq = f - 2;
+  j = wp + NB - i + 1;
+  S[25] = 0.5*fp*fm*fq*LB[j - 1] - 0.16666666666666666*f*fm*fq*LB[j] - 0.5*fp*f*fq*LB[j - 2] + 0.16666666666666666*fp*f*fm*LB[j - 3];
+  D = P - D; D < 2 ? D = 2;
+  i = floor(D); f = D - i; fm = f - 1; fp = f + 1; fq = f - 2;
+  j = wp + NB - i + 1;
+  S[35] = 0.5*fp*fm*fq*LN[j - 1] - 0.16666666666666666*f*fm*fq*LN[j] - 0.5*fp*f*fq*LN[j - 2] + 0.16666666666666666*fp*f*fm*LN[j - 3];
+  S[25];
+);
+
+// bridge: passive parallel junction (reflection -1 + kap*sum over strings),
+// then the string's own loss and loss filter; bow junction; write lines
+function tbow(S, LB, LN) local(rB, vl, vr, u, au, kk, ks, md, Bq, Cq, x, q, bv) (
+  rB = S[25];
+  u = kap*bsum - rB;
+  S[16] = u + S[18]*(S[16] - u);
+  vl = S[17]*S[16];
+  vr = -S[29]*S[35];
+  S[9] += (S[10] - S[9])*S[11];
+  S[14] *= accd;
+  kk = S[9]*(1 + S[14]);
+  q = 0;
+  kk > 0.0001 ? (
+    S[6] += (S[7] - S[6])*S[8];
+    S[12] += (S[13] - S[12])*dirc;
+    bv = S[6]*S[12];
+    S[26] += (rand(2) - 1 - S[26])*nzc;
+    md = 0.3*(1 + rosin*S[26]);
+    u = vl + vr - bv; au = abs(u);
+    ks = 0.8*kk;
+    au > ks ? (
+      Bq = 0.1 + kk*md - au; Cq = 0.1*(ks - au);
+      x = 0.5*(sqrt(Bq*Bq - 4*Cq) - Bq);
+      q = u > 0 ? x - au : au - x;
+      S[15] = 1;
+    ) : S[15] > 0.5 ? (
+      Bq = 0.1 + kk*md - au; Cq = Bq*Bq - 0.4*(ks - au);
+      (Bq < 0 && Cq >= 0) ? (
+        x = 0.5*(sqrt(Cq) - Bq);
+        q = u > 0 ? x - au : au - x;
+      ) : (
+        q = -u; S[15] = 0;
+      );
+    ) : (
+      q = -u;
+    );
+  );
+  LB[wp] = LB[wp + NB] = vr + q;
+  LN[wp] = LN[wp + NB] = vl + q;
+);
+
+j = 0;
+loop(4, S = ST + j*STRIDE; S[24] = -1; S[12] = S[13] = 1; S[29] = 1; S[20] = S[30] = 0.1; S[3] = coef(0.004); j += 1;);
+accd = exp(-1/(0.06*srate));
+nzc = 1 - exp(-TWOPI*2500/srate);
+vac = coef(0.05); bdc = coef(0.005);
+bowdir = 1; curS = -1; curN = -1; pmode = -1; dsrc = -1; hn = 0; agec = 1;
+ccv = 100/127; ccl = 0.03 + 0.97*ccv; ccok = 0; atv = 0;
+idle = 1; wp = 0; pkb = 0; vph = 0; vamp = 0; vampt = 0; bendv = 0; bendt = 0;
+
+@slider
+pmode != slider2 ? ( pmode = slider2; all_off(); );
+dsrc != slider3 ? ( dsrc = slider3; ccok = 0; );
+pr = 0.02*pow(75, slider4);
+beta0 = 0.2*pow(0.225, slider5);
+att = slider6; bowlen = slider7;
+vdepth = slider8; vspeed = slider9; vdelay = slider10; port = slider11;
+rosin = 1.2*slider12; sym = slider13; kap = 0.012*sym; ring = slider14; bright = slider15;
+body = slider16; width = slider17; bendr = slider18; tune = slider19; master = slider20;
+pk = srate/tune*exp(69*K12);
+morph = slider1;
+inst_update();
+
+@block
+qn = 0; qi = 0; sc = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  qn < 1024 ? ( QO[qn] = ofs; QA[qn] = m1; QB[qn] = m2; QC[qn] = m3; qn += 1; );
+);
+slider1 != morph ? ( morph = slider1; inst_update(); );
+ccl += (0.03 + 0.97*ccv - ccl)*(1 - exp(-samplesblock/(0.02*srate)));
+nbow = 0; nfing = 0;
+block_str(S0); block_str(S1); block_str(S2); block_str(S3);
+nbow > 0 ? vt += samplesblock/srate;
+venv = min(1, max(0, (vt - vdelay)/0.4));
+vj = 0.97*vj + 0.25*(rand(2) - 1);
+dj = 0.97*dj + 0.25*(rand(2) - 1);
+vinc = TWOPI*vrate*vspeed*(1 + 0.04*vj)/srate;
+vampt = nfing > 0 ? vdep*0.01*vdepth*2*venv*(1 + 0.1*dj)*(1 + (dsrc == 4 ? 0 : 1.5*atv)) : 0;
+idle = (nbow == 0 && qn == 0 && pkb < 0.000002) ? 1 : 0;
+pkb = 0;
+
+@sample
+while (qi < qn && QO[qi] <= sc) ( handle(QA[qi], QB[qi], QC[qi]); qi += 1; );
+sc += 1;
+idle ? (
+  spl0 = 0; spl1 = 0;
+) : (
+  vph += vinc; vph >= TWOPI ? vph -= TWOPI;
+  vamp += (vampt - vamp)*vac;
+  vibv = vamp*sin(vph);
+  bendv += (bendt - bendv)*bdc;
+  xb = tread(S0, L0B, L0N) + tread(S1, L1B, L1N) + tread(S2, L2B, L2N) + tread(S3, L3B, L3N);
+  bsum = xb;
+  tbow(S0, L0B, L0N); tbow(S1, L1B, L1N); tbow(S2, L2B, L2N); tbow(S3, L3B, L3N);
+  wp += 1; wp >= NB ? wp = 0;
+  dx = xb - bx2; bx2 = bx1; bx1 = xb;
+  oL = 0; oR = 0; bp = BM;
+  loop(NM,
+    y = bp[2]*dx + bp[0]*bp[3] + bp[1]*bp[4];
+    bp[4] = bp[3]; bp[3] = y;
+    oL += bp[5]*y; oR += bp[6]*y;
+    bp += 8;
+  );
+  hpz += (xb - hpz)*hpc; lpz += (xb - hpz - lpz)*lpc;
+  spl0 = sclip((oL + dg*lpz)*outg);
+  spl1 = sclip((oR + dg*lpz)*outg);
+  pkb = max(pkb, abs(spl0) + abs(spl1));
+);
