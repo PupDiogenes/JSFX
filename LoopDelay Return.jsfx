@@ -1,0 +1,47 @@
+desc:LoopDelay Return - closes the loop for LoopDelay Send and adds the dry signal
+//tags: delay feedback send return loop
+//author: Designed by PupDiogenes. Code translated from natural language by Anthropic Opus 5.5.
+
+options:gmem=LoopDelay
+
+slider1:1<1,12,1>Pair ID
+
+in_pin:In L
+in_pin:In R
+out_pin:Out L
+out_pin:Out R
+
+@init
+RING = 16384;
+REG = 4 * RING + 16;
+lastcnt = -1;
+live = 0;
+
+@block
+pid = max(1, min(12, floor(slider1 + 0.5)));
+base = (pid - 1) * REG;
+H = base + 4 * RING;
+
+// The Send bumps a counter every block; if it hasn't moved, there's no Send.
+cnt = gmem[H + 2];
+live = cnt != lastcnt;
+lastcnt = cnt;
+
+st = gmem[H];
+dtrim = gmem[H + 3];
+gmem[H + 1] = live ? st : -2;   // tells the Send this block was captured
+rn = st;
+
+@sample
+live ? (
+  r = rn - floor(rn / RING) * RING;
+  gmem[base + 2 * RING + r] = spl0;
+  gmem[base + 3 * RING + r] = spl1;
+
+  // dry, delayed by the loop FX latency so it lines up after REAPER's compensation
+  dn = rn - dtrim;
+  rd = dn - floor(dn / RING) * RING;
+  spl0 += gmem[base + rd];
+  spl1 += gmem[base + RING + rd];
+  rn += 1;
+);

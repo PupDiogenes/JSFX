@@ -1,0 +1,141 @@
+desc:LoopDelay Send - stereo delay whose feedback runs through your own FX (pair with LoopDelay Return)
+//tags: delay feedback send return loop
+//author: Designed by PupDiogenes. Code translated from natural language by Anthropic Opus 5.5.
+
+options:gmem=LoopDelay
+options:maxmem=4200000
+
+slider1:1<0,1,1{Off,On}>Sync to tempo
+slider2:11<0,20,1{1/64,1/32T,1/64.,1/32,1/16T,1/32.,1/16,1/8T,1/16.,1/8,1/4T,1/8.,1/4,1/2T,1/4.,1/2,1/1T,1/2.,1/1,1/1.,2/1}>Time (note)
+slider3:375<1,8000,1>Time (ms, when sync is off)
+slider4:40<0,100,0.1>Feedback (%)
+slider5:0<-60,12,0.1>Dry (dB, -60 = off)
+slider6:1<1,12,1>Pair ID
+slider7:0<0,8192,1>Loop trim (samples of latency in your loop FX)
+
+in_pin:In L
+in_pin:In R
+out_pin:Delay L
+out_pin:Delay R
+
+@init
+// Shared memory per pair: dry ring L/RING, return ring L/RING, then a small header.
+RING = 16384;
+REG = 4 * RING + 16;
+
+NV = 0;   // note values in beats, matching the Time (note) list
+NV[0]=1/16; NV[1]=1/12; NV[2]=3/32; NV[3]=1/8; NV[4]=1/6; NV[5]=3/16; NV[6]=1/4;
+NV[7]=1/3; NV[8]=3/8; NV[9]=1/2; NV[10]=2/3; NV[11]=3/4; NV[12]=1; NV[13]=4/3;
+NV[14]=3/2; NV[15]=2; NV[16]=8/3; NV[17]=3; NV[18]=4; NV[19]=6; NV[20]=8;
+
+dlen = ceil(8 * srate) + 2 * RING;     // 8 s of delay plus headroom
+bufL = 64;
+bufR = bufL + dlen;
+memset(bufL, 0, 2 * dlen);
+
+scount = 0;       // absolute sample counter
+pstart = -1;      // start of the previous block (-1: none yet)
+plen = 0;
+first = 1;
+connected = 0;
+late = 0;
+pid = 0;
+tcoef = 1 - exp(-1 / (0.05 * srate));
+
+function clearpair(id) local(b, i)
+(
+  b = (id - 1) * REG;
+  i = 0;
+  loop(REG, gmem[b + i] = 0; i += 1;);
+);
+
+@slider
+newpid = max(1, min(12, floor(slider6 + 0.5)));
+newpid != pid ? (
+  pid = newpid;
+  clearpair(pid);
+  pstart = -1;
+);
+fb = slider4 / 100;
+dryg = slider5 > -60 ? 10 ^ (slider5 / 20) : 0;
+trim = max(0, min(8192, floor(slider7 + 0.5)));
+
+@block
+base = (pid - 1) * REG;
+H = base + 4 * RING;
+
+bpm = tempo > 0 ? tempo : 120;
+dt = slider1 > 0.5 ? NV[slider2] * 60 / bpm * srate : slider3 * 0.001 * srate;
+dtgt = min(max(dt, 1), dlen - 2 * RING);
+first ? (ds = dtgt; first = 0);
+
+// Feed back what the Return captured during the previous block.
+// Each returned sample goes back to the delay-line position it came from
+// (minus the loop FX latency), so the repeat time stays exactly what you set.
+connected = (pstart >= 0 && gmem[H + 1] == pstart);
+connected && fb > 0 ? (
+  earliest = floor(scount - ds) + 2;   // first position not yet read
+  m = pstart;
+  loop(plen,
+    r = m - floor(m / RING) * RING;
+    p = m - trim;
+    p < earliest ? (p = earliest);
+    p = min(p, scount - 1);
+    i = p - floor(p / dlen) * dlen;
+
+    vL = gmem[base + 2 * RING + r] * fb;
+    vR = gmem[base + 3 * RING + r] * fb;
+    vL = min(max(vL, -3), 3); vR = min(max(vR, -3), 3);
+    vL = vL * (27 + vL * vL) / (27 + 9 * vL * vL);   // soft limit
+    vR = vR * (27 + vR * vR) / (27 + 9 * vR * vR);
+    bufL[i] += vL;
+    bufR[i] += vR;
+    m += 1;
+  );
+);
+late = connected && fb > 0 && (ds < plen + trim + 2);
+
+// Tell the Return where this block starts and how far to delay the dry.
+gmem[H] = scount;
+gmem[H + 2] += 1;
+gmem[H + 3] = trim;
+pstart = scount;
+plen = samplesblock;
+
+@sample
+n = scount;
+i = n - floor(n / dlen) * dlen;
+bufL[i] = spl0;
+bufR[i] = spl1;
+
+r = n - floor(n / RING) * RING;
+gmem[base + r] = spl0 * dryg;
+gmem[base + RING + r] = spl1 * dryg;
+
+ds += (dtgt - ds) * tcoef;
+rp = n - ds;
+rp -= floor(rp / dlen) * dlen;
+i0 = floor(rp); fr = rp - i0;
+i1 = i0 + 1; i1 >= dlen ? (i1 = 0);
+spl0 = bufL[i0] + (bufL[i1] - bufL[i0]) * fr;
+spl1 = bufR[i0] + (bufR[i1] - bufR[i0]) * fr;
+
+scount += 1;
+
+@gfx 440 44
+gfx_set(0.95, 0.95, 0.93, 1); gfx_rect(0, 0, gfx_w, gfx_h);
+gfx_setfont(1, "Arial", 14);
+gfx_x = 8; gfx_y = 6;
+connected ? (
+  gfx_set(0, 0, 0, 1);
+  sprintf(#st, "Return connected (pair %d)", pid);
+) : (
+  gfx_set(0.7, 0.1, 0.1, 1);
+  sprintf(#st, "No Return for pair %d: add LoopDelay Return after your FX", pid);
+);
+gfx_drawstr(#st);
+gfx_x = 8; gfx_y = 24;
+late ? (
+  gfx_set(0.7, 0.1, 0.1, 1);
+  gfx_drawstr("Delay is shorter than the loop latency: repeats will run late");
+);
