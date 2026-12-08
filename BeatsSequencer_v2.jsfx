@@ -1,4 +1,4 @@
-desc:BeatsSequencer - 16-pattern step sequencer and controller for Korg volca beats
+desc:BeatsSequencer v2 - 16-pattern step sequencer and controller for Korg volca beats
 //author: PupDiogenes
 //tags: MIDI sequencer drum volca
 //
@@ -12,21 +12,36 @@ desc:BeatsSequencer - 16-pattern step sequencer and controller for Korg volca be
 // CC 50-53  PCM SPEED (clap, claves, agogo, crash)
 // CC 54 STUTTER TIME, 55 STUTTER DEPTH, 56 TOM DECAY, 57 CL HAT DECAY, 58 OP HAT DECAY, 59 HAT GRAIN
 //
+// Control notes (consumed, never sent on). Base note B is adjustable 76-90 (default 84), so the
+// 38-note block B..B+37 can never overlap the volca's notes 36-75:
+//   B+0..15   pattern 1-16
+//   B+16..25  mute toggle  (kick..crash)
+//   B+26..35  solo toggle  (kick..crash)
+//   B+36      sequencer play
+//   B+37      sequencer stop
+//
 // Mouse:
-//   Step pad     click = on/off, drag up/down = velocity, wheel = velocity, right-click = clear
-//   Knob         drag (shift = fine), wheel, right-click = clear that knob's motion in this pattern
-//   Readouts     drag up/down or wheel
-// With SEQ PARAMS on: knob moves while playing are recorded into the current step(s) of the
-// pattern; knob moves while stopped set the pattern's start value. Each pattern's parameters
-// return to their start values when the pattern loops to step 1.
+//   Instrument name   click = select, shift-click = add/remove from selection
+//   Step pads         click or drag = toggle each pad you pass over, shift-drag = velocity,
+//                     ctrl/cmd = fine, wheel = velocity, right-click = clear, double-click = type value
+//   Knobs             drag (ctrl/cmd = fine), wheel, right-click = clear motion, double-click = type value
+//                     On a selected instrument, level/speed knobs move every selected instrument
+//                     by the same amount.
+//   Readouts          drag or wheel, double-click = type value
+//   Typing            digits, Backspace, Enter = set, Esc = cancel
+// COPY copies the selected instruments (or the whole pattern). PASTE NOTES pastes steps and
+// velocities, PASTE PARAM pastes parameter start values and motion. Copied rows go to selected
+// rows in order, top to bottom; one copied row goes to every selected row; with nothing selected
+// they go back to their own instruments.
 
 slider1:10<1,16,1>MIDI Out Channel
-slider2:84<0,112,1>Pattern Switch Base Note
-slider3:0<0,16,1{Omni,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}>Pattern Switch Channel
+slider2:84<76,90,1>Control Base Note
+slider3:0<0,16,1{Omni,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}>Control Channel
 slider4:1<1,16,1>Pattern
 slider5:1<0,1,1{Off,On}>Sequence All Parameters
 slider6:1<0,1,1{Off,On}>Velocity To Part Level
 slider7:100<1,127,1>New Step Velocity
+slider8:1<0,1,1{Off,On}>MIDI Thru
 
 in_pin:none
 out_pin:none
@@ -39,7 +54,7 @@ gfx_clear = 789516; // 0x0C0C0C
 m_vel     = 0;      // 16 pat * 10 part * 16 step   (0 = off, 1..127 = velocity)
 m_base    = 2560;   // 16 pat * 20 param            (start value of each parameter)
 m_auto    = 2880;   // 16 pat * 20 param * 16 step  (-1 = no motion on this step)
-m_live    = 8000;   // 20  live values when SEQ PARAMS is off
+m_live    = 8000;   // 20  live values when SEQ ALL PARAMS is off
 m_cur     = 8020;   // 20  current values (what the Volca has)
 m_dirty   = 8040;   // 20
 m_held    = 8060;   // 20  knob currently held with the mouse
@@ -49,7 +64,12 @@ m_def     = 8100;   // 20  defaults
 m_sent    = 8128;   // 128 last value sent per CC number
 m_sofs    = 8256;   // 64  step offsets in this block
 m_sk      = 8320;   // 64  step counters in this block
-m_clip    = 8400;   // 500 copy/paste buffer
+m_clip    = 8400;   // 510 clipboard: rows[10], vel[10*16], base[20], auto[20*16]
+m_mute    = 9000;   // 10
+m_solo    = 9010;   // 10
+m_sel     = 9020;   // 10  selected instruments
+m_grp     = 9040;   // 20  knob group being moved together
+m_tgt     = 9060;   // 10  paste targets
 
 m_note[0] = 36; m_note[1] = 38; m_note[2] = 43; m_note[3] = 50; m_note[4] = 42;
 m_note[5] = 46; m_note[6] = 39; m_note[7] = 75; m_note[8] = 67; m_note[9] = 49;
@@ -70,7 +90,7 @@ m_note[5] = 46; m_note[6] = 39; m_note[7] = 75; m_note[8] = 67; m_note[9] = 49;
   memcpy(m_live, m_def, 20);
   memcpy(m_cur, m_def, 20);
 
-  // demo groove in pattern 1: four on the floor, backbeat with ghosts, eighth hats with accents
+  // demo groove in pattern 1
   m_vel[0*16 + 0] = 120; m_vel[0*16 + 4] = 120; m_vel[0*16 + 8] = 120; m_vel[0*16 + 12] = 120;
   m_vel[1*16 + 4] = 110; m_vel[1*16 + 12] = 110; m_vel[1*16 + 7] = 35; m_vel[1*16 + 15] = 35;
   i = 0; loop(8, m_vel[4*16 + i*2] = ((i & 1) ? 55 : 105); i += 1;);
@@ -78,11 +98,17 @@ m_note[5] = 46; m_note[6] = 39; m_note[7] = 75; m_note[8] = 67; m_note[9] = 49;
   inited = 1;
 );
 
-// non-persistent state, reset on every @init
+// non-persistent state, reset on every @init (mute/solo/selection open, sequencer playing)
 memset(m_sent, -1, 128);
 memset(m_held, 0, 20);
 memset(m_dirty, 0, 20);
+memset(m_mute, 0, 10);
+memset(m_solo, 0, 10);
+memset(m_sel, 0, 10);
+memset(m_grp, 0, 20);
 i = 0; loop(10, m_lastvel[i] = 127; i += 1;);
+seqRun = 1;
+reqStart = 0;
 resendAll = 1;
 resync = 1;
 prevSeq = -1;
@@ -93,11 +119,18 @@ discont = 1;
 lastK = -1000000000;
 expectB = -1000000000;
 curStep = 0;
+dStep = 0;
+prevDStep = -1;
 dragKind = 0;
+editKind = 0;
+lastClickT = -1;
 pat = max(0, min(15, floor(slider4 + 0.5) - 1));
 
 // ---------------- engine functions ----------------
 function clampv(v, lo, hi) ( v < lo ? lo : (v > hi ? hi : v); );
+
+function anySolo() local(i, r) ( r = 0; i = 0; loop(10, m_solo[i] ? (r = 1); i += 1;); r; );
+function audible(part) ( !m_mute[part] && (!anySolo() || m_solo[part]); );
 
 function effective(pp, p, s) local(v, i, a) (
   v = m_base[pp * 20 + p];
@@ -112,7 +145,7 @@ function effective(pp, p, s) local(v, i, a) (
 
 // s < 0 : transport stopped -> start values
 function syncParams(s) local(p, v) (
-  slider5 > 0.5 ? (
+  (slider5 > 0.5 && seqRun) ? (
     p = 0;
     loop(20,
       !m_held[p] ? (
@@ -144,34 +177,34 @@ function flushDirty(o) local(p) (
 function fireStep(o, k) local(s, p, v, a, part, nv) (
   s = k - floor(k / 16) * 16;
   curStep = s;
-  slider5 > 0.5 ? (
-    p = 0;
-    loop(20,
-      !m_held[p] ? (
-        v = (s == 0 ? m_base[pat * 20 + p] : m_cur[p]);
-        a = m_auto[pat * 320 + p * 16 + s];
-        a >= 0 ? (v = a);
-        v != m_cur[p] ? ( m_cur[p] = v; m_dirty[p] = 1; );
-      ) : (
-        m_auto[pat * 320 + p * 16 + s] = m_cur[p];  // motion record while knob is held
+  seqRun ? (
+    slider5 > 0.5 ? (
+      p = 0;
+      loop(20,
+        !m_held[p] ? (
+          v = (s == 0 ? m_base[pat * 20 + p] : m_cur[p]);
+          a = m_auto[pat * 320 + p * 16 + s];
+          a >= 0 ? (v = a);
+          v != m_cur[p] ? ( m_cur[p] = v; m_dirty[p] = 1; );
+        );
+        p += 1;
       );
-      p += 1;
     );
-  );
-  velLvl ? (
+    velLvl ? (
+      part = 0;
+      loop(10,
+        nv = m_vel[pat * 160 + part * 16 + s];
+        (nv > 0 && audible(part)) ? ( m_lastvel[part] = nv; m_dirty[part] = 1; );
+        part += 1;
+      );
+    );
+    flushDirty(o);
     part = 0;
     loop(10,
       nv = m_vel[pat * 160 + part * 16 + s];
-      nv > 0 ? ( m_lastvel[part] = nv; m_dirty[part] = 1; );
+      (nv > 0 && audible(part)) ? ( midisend(o, 144 + ch, m_note[part], nv); );  // 0x90
       part += 1;
     );
-  );
-  flushDirty(o);
-  part = 0;
-  loop(10,
-    nv = m_vel[pat * 160 + part * 16 + s];
-    nv > 0 ? ( midisend(o, 144 + ch, m_note[part], nv); );  // 0x90
-    part += 1;
   );
 );
 
@@ -183,6 +216,14 @@ function switchPattern(np, o) (
   flushDirty(o);
 );
 
+function startSeq(o) local(i) (
+  seqRun = 1;
+  memset(m_sent, -1, 128);
+  i = 0; loop(20, m_dirty[i] = 1; i += 1;);
+  syncParams(playing ? curStep : -1);
+  flushDirty(o);
+);
+
 // ---------------- edit functions (GUI) ----------------
 function setParam(p, v) (
   v = clampv(floor(v + 0.5), 0, 127);
@@ -190,11 +231,37 @@ function setParam(p, v) (
     m_cur[p] = v;
     m_dirty[p] = 1;
     slider5 > 0.5 ? (
-      playing ? ( m_auto[pat * 320 + p * 16 + curStep] = v; ) : ( m_base[pat * 20 + p] = v; );
+      (playing && seqRun) ? ( m_auto[pat * 320 + p * 16 + dStep] = v; ) : ( m_base[pat * 20 + p] = v; );
     ) : (
       m_live[p] = v;
     );
   );
+);
+
+// level/speed knobs on a selected instrument move every selected instrument together
+function buildGroup(p) local(row, r, q, n) (
+  memset(m_grp, 0, 20);
+  m_grp[p] = 1; n = 1;
+  row = (p < 10 ? p : (p < 14 ? p - 4 : -1));
+  (row >= 0 && m_sel[row]) ? (
+    r = 0;
+    loop(10,
+      m_sel[r] ? (
+        q = (p < 10 ? r : (r >= 6 ? r + 4 : -1));
+        (q >= 0 && !m_grp[q]) ? ( m_grp[q] = 1; n += 1; );
+      );
+      r += 1;
+    );
+  );
+  n;
+);
+
+function applyDelta(p, nv) local(d, q) (
+  nv = clampv(floor(nv + 0.5), 0, 127);
+  d = nv - m_cur[p];
+  setParam(p, nv);
+  q = 0;
+  loop(20, (m_grp[q] && q != p) ? ( setParam(q, m_cur[q] + d); ); q += 1;);
 );
 
 function clearMotion(p) (
@@ -214,6 +281,8 @@ function patHasNotes(pp) local(i, r) (
   r;
 );
 
+function selCount() local(i, n) ( n = 0; i = 0; loop(10, m_sel[i] ? (n += 1); i += 1;); n; );
+
 function selectPattern(np) (
   pat = np;
   slider4 = np + 1;
@@ -228,9 +297,104 @@ function getSetting(id) (
 function setSetting(id, v) (
   v = floor(v + 0.5);
   id == 1 ? ( slider1 = clampv(v, 1, 16); sliderchange(slider1); );
-  id == 2 ? ( slider2 = clampv(v, 0, 112); sliderchange(slider2); );
+  id == 2 ? ( slider2 = clampv(v, 76, 90); sliderchange(slider2); );
   id == 3 ? ( slider3 = clampv(v, 0, 16); sliderchange(slider3); );
   id == 4 ? ( slider7 = clampv(v, 1, 127); sliderchange(slider7); );
+);
+
+// ---------------- copy / paste ----------------
+function doCopy() local(r, n) (
+  n = 0; r = 0;
+  loop(10,
+    m_sel[r] ? ( m_clip[n] = r; memcpy(m_clip + 10 + n * 16, m_vel + pat * 160 + r * 16, 16); n += 1; );
+    r += 1;
+  );
+  clipWhole = (n == 0);
+  clipWhole ? (
+    r = 0;
+    loop(10, m_clip[r] = r; memcpy(m_clip + 10 + r * 16, m_vel + pat * 160 + r * 16, 16); r += 1;);
+    n = 10;
+  );
+  memcpy(m_clip + 170, m_base + pat * 20, 20);
+  memcpy(m_clip + 190, m_auto + pat * 320, 320);
+  clipN = n;
+  hasClip = 1;
+);
+
+function buildTargets() local(r, n) (
+  n = 0; r = 0;
+  loop(10, m_sel[r] ? ( m_tgt[n] = r; n += 1; ); r += 1;);
+  n == 0 ? (
+    r = 0; loop(clipN, m_tgt[r] = m_clip[r]; r += 1;);
+    n = clipN; tgtFromSel = 0;
+  ) : ( tgtFromSel = 1; );
+  n;
+);
+
+function pasteNotes() local(nt, i, slot) (
+  hasClip ? (
+    nt = buildTargets();
+    i = 0;
+    loop(nt,
+      slot = (clipN == 1 ? 0 : i);
+      slot < clipN ? ( memcpy(m_vel + pat * 160 + m_tgt[i] * 16, m_clip + 10 + slot * 16, 16); );
+      i += 1;
+    );
+  );
+);
+
+function pasteParams() local(nt, i, slot, src, tg) (
+  hasClip ? (
+    nt = buildTargets();
+    i = 0;
+    loop(nt,
+      slot = (clipN == 1 ? 0 : i);
+      slot < clipN ? (
+        src = m_clip[slot]; tg = m_tgt[i];
+        m_base[pat * 20 + tg] = m_clip[170 + src];
+        memcpy(m_auto + pat * 320 + tg * 16, m_clip + 190 + src * 16, 16);
+        (src >= 6 && tg >= 6) ? (
+          m_base[pat * 20 + tg + 4] = m_clip[170 + src + 4];
+          memcpy(m_auto + pat * 320 + (tg + 4) * 16, m_clip + 190 + (src + 4) * 16, 16);
+        );
+      );
+      i += 1;
+    );
+    (clipWhole && !tgtFromSel) ? (
+      memcpy(m_base + pat * 20 + 14, m_clip + 170 + 14, 6);
+      memcpy(m_auto + pat * 320 + 14 * 16, m_clip + 190 + 14 * 16, 96);
+    );
+    resync = 1;
+  );
+);
+
+function clearSteps() local(r) (
+  selCount() == 0 ? ( memset(m_vel + pat * 160, 0, 160); ) : (
+    r = 0; loop(10, m_sel[r] ? memset(m_vel + pat * 160 + r * 16, 0, 16); r += 1;);
+  );
+);
+
+function clearAllMotion() local(r) (
+  selCount() == 0 ? ( memset(m_auto + pat * 320, -1, 320); ) : (
+    r = 0;
+    loop(10,
+      m_sel[r] ? (
+        memset(m_auto + pat * 320 + r * 16, -1, 16);
+        r >= 6 ? memset(m_auto + pat * 320 + (r + 4) * 16, -1, 16);
+      );
+      r += 1;
+    );
+  );
+  resync = 1;
+);
+
+// mute/solo: on a selected instrument, applies to every selected instrument
+function toggleMS(isSolo, row) local(nv, r, b) (
+  b = (isSolo ? m_solo : m_mute);
+  nv = !b[row];
+  (m_sel[row] && selCount() > 1) ? (
+    r = 0; loop(10, m_sel[r] ? (b[r] = nv); r += 1;);
+  ) : ( b[row] = nv; );
 );
 
 // ---------------- names ----------------
@@ -246,9 +410,7 @@ function paramName(p) (
   p == 17 ? "CL HAT DECAY" : p == 18 ? "OP HAT DECAY" : "HAT GRAIN";
 );
 
-function paramKind(p) (
-  p < 10 ? "LEVEL" : p < 14 ? "PCM SPEED" : "";
-);
+function paramKind(p) ( p < 10 ? "LEVEL" : (p < 14 ? "PCM SPEED" : ""); );
 
 function pcName(n) local(c) (
   c = n - floor(n / 12) * 12;
@@ -273,8 +435,34 @@ function textAt(x, y, w, h, s, align) local(tw, th) (
 );
 function hit(x, y, w, h) ( mx >= x && mx < x + w && my >= y && my < y + h; );
 
-function ybar(x, y, w, h, s) (
-  setcol(245, 212, 31); frect(x, y, w, h);
+function isDbl(t) local(r, now) (
+  now = time_precise();
+  r = (t == lastClickT && now - lastClickTime < 0.35);
+  lastClickT = (r ? -1 : t);
+  lastClickTime = now;
+  r;
+);
+
+function openEdit(kind, id, val, x, y, w, h) (
+  editKind = kind; editId = id; editVal = 0; editLen = 0; editOrig = val;
+  editX = x; editY = y; editW = w; editH = h;
+  dragKind = 0;
+  while (gfx_getchar() > 0) ( 0; );   // drop stale keys
+);
+
+function commitEdit() local(v) (
+  editLen > 0 ? (
+    v = editVal;
+    editKind == 1 ? ( buildGroup(editId); applyDelta(editId, v); );
+    editKind == 2 ? ( m_vel[editId] = clampv(v, 0, 127); );
+    editKind == 3 ? ( setSetting(editId, v); );
+  );
+  editKind = 0;
+);
+
+function ybar(x, y, w, h, s, selected) (
+  selected ? setcol(243, 140, 30) : setcol(245, 212, 31);
+  frect(x, y, w, h);
   setcol(12, 12, 12); gfx_setfont(1); textAt(x, y, w, h, s, 0);
 );
 
@@ -292,7 +480,7 @@ function arcSeg(cx, cy, rr, n) local(i, a1, a2) (
   );
 );
 
-function knob(cx, cy, r, p) local(v, ang, dx, dy, over, n) (
+function knob(cx, cy, r, p) local(v, ang, dx, dy, over, n, q) (
   v = m_cur[p];
   dx = mx - cx; dy = my - cy;
   over = (dx * dx + dy * dy <= (r + 5) * (r + 5));
@@ -309,18 +497,35 @@ function knob(cx, cy, r, p) local(v, ang, dx, dy, over, n) (
   m_held[p] ? ( setcol(243, 240, 181); ocirc(cx, cy, r + 5); );
   over ? ( hoverP = p; );
   (over && mdown && dragKind == 0) ? (
-    dragKind = 1; dragId = p; dragAcc = v; dragLastY = mouse_y; m_held[p] = 1;
+    isDbl(1000 + p) ? (
+      openEdit(1, p, v, cx - 24, cy - 10, 48, 20);
+    ) : (
+      buildGroup(p);
+      q = 0; loop(20, m_grp[q] ? (m_held[q] = 1); q += 1;);
+      dragKind = 1; dragId = p; dragAcc = v; dragLastY = mouse_y;
+    );
   );
-  (over && rdown) ? ( clearMotion(p); );
-  (over && wheel != 0 && dragKind == 0) ? ( setParam(p, v + wheel * (shift ? 1 : 4)); );
+  (over && rdown && dragKind == 0) ? (
+    buildGroup(p);
+    q = 0; loop(20, m_grp[q] ? clearMotion(q); q += 1;);
+  );
+  (over && wheel != 0 && dragKind == 0) ? (
+    buildGroup(p);
+    applyDelta(p, v + wheel * (ctrl ? 1 : 4));
+  );
 );
 
-function colX(s) ( 175 + s * 50 + floor(s / 4) * 4; );
+PADW = 44;
+function colX(s) ( 190 + s * 49 + floor(s / 4) * 4; );
 
-function pad(part, s, x, y, w, h) local(idx, v, over, fh, isPlay) (
+function togglePad(idx) (
+  m_vel[idx] = (m_vel[idx] > 0 ? 0 : floor(slider7 + 0.5));
+);
+
+function pad(part, s, x, y, w, h, aud) local(idx, v, over, fh, isPlay) (
   idx = pat * 160 + part * 16 + s;
   v = m_vel[idx];
-  isPlay = (playing && s == curStep);
+  isPlay = (playing && s == dStep);
   over = hit(x, y, w, h);
   v > 0 ? (
     setcol(96, 77, 48); frect(x, y, w, h);
@@ -330,30 +535,55 @@ function pad(part, s, x, y, w, h) local(idx, v, over, fh, isPlay) (
     setcol(66, 55, 38); frect(x, y, w, h);
   );
   setcol(40, 33, 22); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  !aud ? ( setcol(0, 0, 0); gfx_a = 0.45; frect(x, y, w, h); gfx_a = 1; );
   isPlay ? ( setcol(255, 240, 200); gfx_a = 0.2; frect(x, y, w, h); gfx_a = 1; );
   over ? ( setcol(255, 255, 255); gfx_a = 0.12; frect(x, y, w, h); gfx_a = 1; );
   isPlay ? setcol(255, 80, 45) : (v > 0 ? setcol(150, 35, 22) : setcol(48, 22, 16));
   fcirc(x + w / 2, y + 6, 3);
-  over ? ( hoverPad = idx; hoverPart = part; hoverStep = s; );
+  over ? ( hoverPad = idx; );
+  // start of a click / drag
   (over && mdown && dragKind == 0) ? (
-    dragKind = 2; dragId = idx; padWasOn = (v > 0);
-    padStartVel = (v > 0 ? v : floor(slider7 + 0.5));
-    m_vel[idx] = padStartVel; dragStartY = mouse_y; padMoved = 0;
+    shift ? (
+      v == 0 ? ( m_vel[idx] = floor(slider7 + 0.5); );
+      dragKind = 4; dragId = idx; padStartVel = m_vel[idx]; dragStartY = mouse_y;
+    ) : isDbl(2000 + idx) ? (
+      m_vel[idx] = dblPrevVel;   // undo the first click's toggle, then type
+      openEdit(2, idx, dblPrevVel, x, y + 8, w, 20);
+    ) : (
+      dblPrevVel = v;
+      togglePad(idx);
+      dragKind = 2; lastPad = idx;
+    );
+  );
+  // paint-toggle: each pad flips when entered, again only after another pad was hit
+  (over && lmb && !mdown && dragKind == 2 && idx != lastPad) ? (
+    togglePad(idx); lastPad = idx; lastClickT = -1;
   );
   (over && rdown) ? ( m_vel[idx] = 0; );
   (over && wheel != 0 && v > 0 && dragKind == 0) ? (
-    m_vel[idx] = clampv(floor(v + wheel * (shift ? 1 : 4)), 1, 127);
+    m_vel[idx] = clampv(floor(v + wheel * (ctrl ? 1 : 4)), 1, 127);
   );
 );
 
-function button(x, y, w, h, label, lit) local(over) (
+function button(x, y, w, h, label, face, lit) local(over) (
   over = hit(x, y, w, h);
   strlen(label) ? ( wlabel(x - 15, y - 15, w + 30, label); );
   lit ? setcol(243, 240, 181) : setcol(158, 158, 158);
   frect(x, y, w, h);
   over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, y, w, h); gfx_a = 1; );
   setcol(70, 70, 70); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  strlen(face) ? ( setcol(20, 20, 20); gfx_setfont(1); textAt(x, y, w, h, face, 0); );
   (over && mdown && dragKind == 0);
+);
+
+function msBtn(x, y, isSolo, row) local(over, on) (
+  over = hit(x, y, 17, 18);
+  on = (isSolo ? m_solo[row] : m_mute[row]);
+  on ? (isSolo ? setcol(245, 212, 31) : setcol(230, 70, 40)) : setcol(120, 120, 120);
+  frect(x, y, 17, 18);
+  over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, y, 17, 18); gfx_a = 1; );
+  setcol(20, 20, 20); gfx_setfont(1); textAt(x, y, 17, 18, isSolo ? "S" : "M", 0);
+  (over && mdown && dragKind == 0) ? ( toggleMS(isSolo, row); );
 );
 
 function valbox(x, y, w, h, id, label) local(over, v, hi) (
@@ -363,7 +593,7 @@ function valbox(x, y, w, h, id, label) local(over, v, hi) (
   setcol(255, 50, 32); gfx_setfont(2);
   v = floor(getSetting(id) + 0.5);
   id == 2 ? (
-    hi = v + 15;
+    hi = v + 37;
     sprintf(#vb, "%s%d-%s%d", pcName(v), noteOct(v), pcName(hi), noteOct(hi));
   ) : id == 3 ? (
     v == 0 ? strcpy(#vb, "OMNI") : sprintf(#vb, "%d", v);
@@ -372,7 +602,11 @@ function valbox(x, y, w, h, id, label) local(over, v, hi) (
   );
   textAt(x, y, w, h, #vb, 0);
   over ? ( hoverSet = id; );
-  (over && mdown && dragKind == 0) ? ( dragKind = 3; dragId = id; dragAcc = v; dragLastY = mouse_y; );
+  (over && mdown && dragKind == 0) ? (
+    isDbl(3000 + id) ? ( openEdit(3, id, v, x, y, w, h); ) : (
+      dragKind = 3; dragId = id; dragAcc = v; dragLastY = mouse_y;
+    );
+  );
   (over && wheel != 0 && dragKind == 0) ? ( setSetting(id, v + wheel); );
 );
 
@@ -389,9 +623,10 @@ np != pat ? ( pat = np; resync = 1; );
 ch = clampv(floor(slider1 + 0.5) - 1, 0, 15);
 velLvl = (slider6 > 0.5);
 seqOn = (slider5 > 0.5);
+thru = (slider8 > 0.5);
 playing = ((play_state & 1) ? 1 : 0);   // 1 = playing, 5 = recording
 
-// a knob left "held" because the editor closed mid-drag
+// knobs left "held" because the editor closed mid-drag
 (dragKind != 0 && time_precise() - gfxTime > 0.5) ? ( memset(m_held, 0, 20); dragKind = 0; );
 
 ch != prevCh ? ( prevCh = ch; resendAll = 1; );
@@ -405,6 +640,8 @@ velLvl != prevVelLvl ? (
   prevVelLvl = velLvl;
   i = 0; loop(10, m_lastvel[i] = 127; m_dirty[i] = 1; i += 1;);
 );
+
+reqStart ? ( reqStart = 0; seqRun = 1; resendAll = 1; resync = 1; );
 
 (playing && !wasPlaying) ? ( resendAll = 1; discont = 1; );
 (!playing && wasPlaying) ? (
@@ -449,19 +686,26 @@ resync ? ( resync = 0; syncParams(playing ? curStep : -1); );
 flushDirty(0);
 
 // ---- merge incoming MIDI with generated steps, in offset order ----
-swBase = floor(slider2 + 0.5);
-swCh = floor(slider3 + 0.5);
+cBase = clampv(floor(slider2 + 0.5), 76, 90);
+cCh = floor(slider3 + 0.5);
 si = 0;
 while (midirecv(ofs, m1, m2, m3)) (
   while (si < nSteps && m_sofs[si] <= ofs) ( fireStep(m_sofs[si], m_sk[si]); si += 1; );
   st = (m1 & 240);
   mc = (m1 & 15);
+  rel = m2 - cBase;
   consumed = 0;
-  ((st == 144 || st == 128) && m2 >= swBase && m2 < swBase + 16 && (swCh == 0 || mc == swCh - 1)) ? (
+  ((st == 144 || st == 128) && rel >= 0 && rel <= 37 && (cCh == 0 || mc == cCh - 1)) ? (
     consumed = 1;
-    (st == 144 && m3 > 0) ? ( switchPattern(m2 - swBase, ofs); );
+    (st == 144 && m3 > 0) ? (
+      rel < 16 ? ( switchPattern(rel, ofs); )
+      : rel < 26 ? ( m_mute[rel - 16] = !m_mute[rel - 16]; )
+      : rel < 36 ? ( m_solo[rel - 26] = !m_solo[rel - 26]; )
+      : rel == 36 ? ( startSeq(ofs); )
+      : ( seqRun = 0; );
+    );
   );
-  !consumed ? (
+  (!consumed && thru) ? (
     // live-played volca notes also get velocity -> level
     (velLvl && st == 144 && m3 > 0 && mc == ch) ? (
       i = 0;
@@ -504,6 +748,7 @@ mx = (mouse_x - ox) / sc;
 my = (mouse_y - oy) / sc;
 lmb = ((mouse_cap & 1) ? 1 : 0);
 rmb = ((mouse_cap & 2) ? 1 : 0);
+ctrl = ((mouse_cap & 4) ? 1 : 0);
 shift = ((mouse_cap & 8) ? 1 : 0);
 mdown = (lmb && !lastL);
 rdown = (rmb && !lastR);
@@ -511,24 +756,35 @@ wheel = mouse_wheel / 120;
 mouse_wheel = 0;
 hoverP = -1; hoverPad = -1; hoverSet = 0;
 
+// ---- display step: the transport position as heard (not the rendered-ahead block position) ----
+playing ? (
+  dk = floor(beat_position * 4 + 0.000001);
+  dStep = dk - floor(dk / 16) * 16;
+) : ( dStep = curStep; );
+
+// ---- number entry ----
+editKind ? (
+  while ((ckey = gfx_getchar()) > 0) (
+    (ckey >= 48 && ckey <= 57 && editLen < 3) ? ( editVal = editVal * 10 + ckey - 48; editLen += 1; );
+    (ckey == 8 && editLen > 0) ? ( editVal = floor(editVal / 10); editLen -= 1; );
+    ckey == 13 ? ( commitEdit(); );
+    ckey == 27 ? ( editKind = 0; );
+  );
+  (mdown || rdown) ? ( editKind = 0; mdown = 0; rdown = 0; );   // click elsewhere cancels
+);
+
 // ---- continue drags ----
 dragKind == 1 ? (
   lmb ? (
-    dragAcc = clampv(dragAcc + (dragLastY - mouse_y) / sc * (shift ? 0.15 : 0.75), 0, 127);
+    dragAcc = clampv(dragAcc + (dragLastY - mouse_y) / sc * (ctrl ? 0.15 : 0.75), 0, 127);
     dragLastY = mouse_y;
-    setParam(dragId, dragAcc);
-  ) : ( m_held[dragId] = 0; dragKind = 0; );
-);
-dragKind == 2 ? (
-  lmb ? (
-    dy = (dragStartY - mouse_y) / sc;
-    abs(dy) > 3 ? ( padMoved = 1; );
-    padMoved ? ( m_vel[dragId] = clampv(floor(padStartVel + dy * 0.8 + 0.5), 1, 127); );
+    applyDelta(dragId, dragAcc);
   ) : (
-    (!padMoved && padWasOn) ? ( m_vel[dragId] = 0; );
+    i = 0; loop(20, m_grp[i] ? (m_held[i] = 0); i += 1;);
     dragKind = 0;
   );
 );
+dragKind == 2 ? ( !lmb ? ( dragKind = 0; ); );
 dragKind == 3 ? (
   lmb ? (
     dragAcc += (dragLastY - mouse_y) / sc * 0.15;
@@ -537,6 +793,32 @@ dragKind == 3 ? (
     dragAcc = getSetting(dragId) + (dragAcc - floor(dragAcc + 0.5));
   ) : ( dragKind = 0; );
 );
+dragKind == 4 ? (
+  lmb ? (
+    dy = (dragStartY - mouse_y) / sc;
+    m_vel[dragId] = clampv(floor(padStartVel + dy * (ctrl ? 0.2 : 0.8) + 0.5), 1, 127);
+  ) : ( dragKind = 0; );
+);
+
+// ---- motion record for held knobs, at the step being heard (fills skipped steps) ----
+recOn = (slider5 > 0.5 && playing && seqRun);
+recOn ? (
+  dd = (prevDStep >= 0 ? (dStep - prevDStep + 16) % 16 : 0);
+  dd > 8 ? ( dd = 0; );
+  p = 0;
+  loop(20,
+    m_held[p] ? (
+      j = 1;
+      loop(dd == 0 ? 1 : dd,
+        s2 = (dd == 0 ? dStep : (prevDStep + j) % 16);
+        m_auto[pat * 320 + p * 16 + s2] = m_cur[p];
+        j += 1;
+      );
+    );
+    p += 1;
+  );
+  prevDStep = dStep;
+) : ( prevDStep = -1; );
 
 // ---- panel ----
 setcol(22, 22, 22); frect(0, 0, 1000, 640);
@@ -562,109 +844,125 @@ knob(270, 66, 21, 16);
 knob(375, 66, 21, 17);
 knob(445, 66, 21, 18);
 knob(515, 66, 21, 19);
-ybar(235, 104, 70, 18, "TOM");
-ybar(340, 104, 210, 18, "HAT");
+ybar(235, 104, 70, 18, "TOM", 0);
+ybar(340, 104, 210, 18, "HAT", 0);
 
-button(235, 160, 96, 26, "SEQ ALL PARAMS", slider5 > 0.5) ? (
+button(228, 160, 92, 26, "SEQ ALL PARAMS", "", slider5 > 0.5) ? (
   slider5 = (slider5 > 0.5 ? 0 : 1); sliderchange(slider5);
 );
-button(345, 160, 96, 26, "VEL > LEVEL", slider6 > 0.5) ? (
+button(330, 160, 92, 26, "VEL > LEVEL", "", slider6 > 0.5) ? (
   slider6 = (slider6 > 0.5 ? 0 : 1); sliderchange(slider6);
 );
-wlabel(455, 145, 96, "PLAY");
-playing ? setcol(243, 240, 181) : setcol(90, 90, 90);
-frect(468, 160, 70, 26);
+button(432, 160, 56, 26, "PLAY", "", seqRun) ? ( reqStart = 1; );
+button(494, 160, 56, 26, "STOP", "", !seqRun) ? ( seqRun = 0; );
 setcol(30, 30, 30);
-gfx_triangle(ox + 497 * sc, oy + 166 * sc, ox + 497 * sc, oy + 180 * sc, ox + 509 * sc, oy + 173 * sc);
+gfx_triangle(ox + 454 * sc, oy + 166 * sc, ox + 454 * sc, oy + 180 * sc, ox + 466 * sc, oy + 173 * sc);
+frect(516, 167, 12, 12);
 
 // ---- title + controls ----
 setcol(243, 140, 30); gfx_setfont(3); textAt(570, 4, 415, 30, "beat sequencer", 1);
 setcol(130, 130, 130); gfx_setfont(5); textAt(570, 32, 415, 12, "for volca beats", 1);
 
-wlabel(575, 46, 105, "PATTERN");
-button(575, 62, 50, 24, "", 0) ? ( selectPattern((pat + 15) % 16); );
-button(630, 62, 50, 24, "", 0) ? ( selectPattern((pat + 1) % 16); );
-setcol(20, 20, 20); gfx_setfont(2);
-textAt(575, 62, 50, 24, "<", 0); textAt(630, 62, 50, 24, ">", 0);
-button(698, 62, 60, 24, "COPY", 0) ? (
-  memcpy(m_clip, m_vel + pat * 160, 160);
-  memcpy(m_clip + 160, m_base + pat * 20, 20);
-  memcpy(m_clip + 180, m_auto + pat * 320, 320);
-  hasClip = 1;
-);
-button(766, 62, 60, 24, "PASTE", hasClip) ? (
-  hasClip ? (
-    memcpy(m_vel + pat * 160, m_clip, 160);
-    memcpy(m_base + pat * 20, m_clip + 160, 20);
-    memcpy(m_auto + pat * 320, m_clip + 180, 320);
-    resync = 1;
-  );
-);
-button(834, 62, 70, 24, "CLR STEPS", 0) ? ( memset(m_vel + pat * 160, 0, 160); );
-button(912, 62, 72, 24, "CLR MOTION", 0) ? ( memset(m_auto + pat * 320, -1, 320); resync = 1; );
+wlabel(575, 47, 100, "PATTERN");
+button(575, 62, 48, 24, "", "<", 0) ? ( selectPattern((pat + 15) % 16); );
+button(627, 62, 48, 24, "", ">", 0) ? ( selectPattern((pat + 1) % 16); );
+button(690, 62, 56, 24, "COPY", "", 0) ? ( doCopy(); );
+wlabel(760, 47, 112, "PASTE");
+button(760, 62, 54, 24, "", "NOTES", hasClip) ? ( pasteNotes(); );
+button(818, 62, 54, 24, "", "PARAM", hasClip) ? ( pasteParams(); );
+wlabel(882, 47, 104, "CLEAR");
+button(882, 62, 50, 24, "", "STEPS", 0) ? ( clearSteps(); );
+button(936, 62, 50, 24, "", "MOTION", 0) ? ( clearAllMotion(); );
 
-valbox(575, 112, 90, 24, 1, "MIDI CH");
-valbox(675, 112, 110, 24, 2, "SWITCH NOTES");
-valbox(795, 112, 85, 24, 3, "SWITCH CH");
-valbox(890, 112, 94, 24, 4, "NEW VEL");
+valbox(575, 112, 80, 24, 1, "MIDI CH");
+valbox(665, 112, 110, 24, 2, "CTRL NOTES");
+valbox(785, 112, 90, 24, 3, "CTRL CH");
+valbox(885, 112, 100, 24, 4, "NEW VEL");
 
-button(575, 160, 90, 26, "SEND ALL", 0) ? ( resendAll = 1; );
+button(575, 160, 80, 26, "SEND ALL", "", 0) ? ( resendAll = 1; );
+button(665, 160, 60, 26, "THRU", "", slider8 > 0.5) ? (
+  slider8 = (slider8 > 0.5 ? 0 : 1); sliderchange(slider8);
+);
 setcol(120, 120, 120); gfx_setfont(5);
-textAt(680, 152, 305, 12, "pad: click on/off, drag or wheel = velocity", -1);
-textAt(680, 165, 305, 12, "knob: drag, shift = fine, right-click = clear motion", -1);
-textAt(680, 178, 305, 12, "readouts: drag or wheel", -1);
+textAt(738, 152, 247, 12, "pads: click/drag toggle, shift-drag velocity", -1);
+textAt(738, 165, 247, 12, "ctrl/cmd fine, double-click to type a value", -1);
+textAt(738, 178, 247, 12, "right-click clears a pad / a knob's motion", -1);
 
 // ---- pattern row ----
-wlabel(15, 219, 80, "PATTERN");
+wlabel(12, 217, 110, "PATTERN");
 i = 0;
 loop(16,
   x = colX(i);
-  over = hit(x, 210, 46, 26);
+  over = hit(x, 210, PADW, 26);
   i == pat ? setcol(243, 240, 181) : setcol(158, 158, 158);
-  frect(x, 210, 46, 26);
-  over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, 210, 46, 26); gfx_a = 1; );
+  frect(x, 210, PADW, 26);
+  over ? ( setcol(255, 255, 255); gfx_a = 0.25; frect(x, 210, PADW, 26); gfx_a = 1; );
   setcol(20, 20, 20); gfx_setfont(2);
-  sprintf(#t, "%d", i + 1); textAt(x, 210, 46, 26, #t, 0);
+  sprintf(#t, "%d", i + 1); textAt(x, 210, PADW, 26, #t, 0);
   patHasNotes(i) ? setcol(220, 50, 30) : setcol(90, 60, 55);
-  fcirc(x + 40, 216, 2);
+  fcirc(x + PADW - 6, 216, 2);
   (over && mdown && dragKind == 0) ? ( selectPattern(i); );
   i += 1;
 );
 
 // ---- instrument rows ----
 setcol(150, 150, 150); gfx_setfont(5);
-textAt(90, 241, 40, 10, "LEVEL", 0);
-textAt(127, 241, 40, 10, "SPEED", 0);
+textAt(108, 241, 40, 10, "LEVEL", 0);
+textAt(143, 241, 40, 10, "SPEED", 0);
 r = 0;
 loop(10,
   y = 252 + r * 38;
-  ybar(15, y + 8, 72, 18, partName(r));
-  knob(110, y + 17, 12, r);
-  r >= 6 ? ( knob(147, y + 17, 12, 4 + r); );
+  ybar(12, y + 8, 58, 18, partName(r), m_sel[r]);
+  (hit(12, y, 58, 34) && mdown && dragKind == 0) ? (
+    shift ? ( m_sel[r] = !m_sel[r]; ) : (
+      (m_sel[r] && selCount() == 1) ? ( m_sel[r] = 0; ) : ( memset(m_sel, 0, 10); m_sel[r] = 1; );
+    );
+  );
+  msBtn(74, y + 8, 0, r);
+  msBtn(93, y + 8, 1, r);
+  knob(128, y + 17, 12, r);
+  r >= 6 ? ( knob(163, y + 17, 12, 4 + r); );
+  aud = audible(r);
   s = 0;
-  loop(16, pad(r, s, colX(s), y, 46, 34); s += 1;);
+  loop(16, pad(r, s, colX(s), y, PADW, 34, aud); s += 1;);
   r += 1;
 );
 
+// ---- number entry box ----
+editKind ? (
+  setcol(38, 6, 6); frect(editX, editY, editW, editH);
+  setcol(243, 240, 181);
+  sline(editX, editY, editX + editW, editY); sline(editX, editY + editH, editX + editW, editY + editH);
+  sline(editX, editY, editX, editY + editH); sline(editX + editW, editY, editX + editW, editY + editH);
+  editLen > 0 ? sprintf(#ed, "%d_", editVal) : strcpy(#ed, "_");
+  setcol(255, 50, 32); gfx_setfont(2); textAt(editX, editY, editW, editH, #ed, 0);
+);
+
 // ---- display + status (drawn last so hover info from this frame is used) ----
-dragKind == 1 ? ( sprintf(#disp, "%4d", m_cur[dragId]); )
-: dragKind == 2 ? ( sprintf(#disp, "v%3d", m_vel[dragId]); )
+editKind ? ( editLen > 0 ? sprintf(#disp, "%4d", editVal) : strcpy(#disp, "   _"); )
+: dragKind == 1 ? ( sprintf(#disp, "%4d", m_cur[dragId]); )
+: dragKind == 4 ? ( sprintf(#disp, "v%3d", m_vel[dragId]); )
 : hoverPad >= 0 ? ( m_vel[hoverPad] > 0 ? sprintf(#disp, "v%3d", m_vel[hoverPad]) : strcpy(#disp, " ---"); )
 : hoverP >= 0 ? ( sprintf(#disp, "%4d", m_cur[hoverP]); )
-: playing ? ( sprintf(#disp, "%2d.%02d", pat + 1, curStep + 1); )
+: playing ? ( sprintf(#disp, "%2d.%02d", pat + 1, dStep + 1); )
 : ( sprintf(#disp, "P-%02d", pat + 1); );
 
 setcol(38, 6, 6); frect(25, 120, 170, 46);
 setcol(255, 50, 32); gfx_setfont(4); textAt(25, 120, 170, 46, #disp, 0);
 
 pk = (dragKind == 1 ? dragId : hoverP);
+cb = clampv(floor(slider2 + 0.5), 76, 90);
 pk >= 0 ? (
   sprintf(#st, "%s %s  CC%d", paramName(pk), paramKind(pk), 40 + pk);
-) : (dragKind == 2 || hoverPad >= 0) ? (
-  hp = (dragKind == 2 ? dragId : hoverPad) - pat * 160;
+) : hoverPad >= 0 ? (
+  hp = hoverPad - pat * 160;
   sprintf(#st, "%s  STEP %d  NOTE %d", partName(floor(hp / 16)), (hp % 16) + 1, m_note[floor(hp / 16)]);
+) : hoverSet == 2 ? (
+  sprintf(#st, "PAT %d-%d MUTE %d SOLO %d PLAY %d STOP %d", cb, cb + 15, cb + 16, cb + 26, cb + 36, cb + 37);
+) : playing ? (
+  sprintf(#st, "STEP %d   (ENGINE %d)", dStep + 1, curStep + 1);
 ) : (
-  sprintf(#st, "PATTERN %d  %s", pat + 1, slider5 > 0.5 ? "SEQ PARAMS ON" : "LIVE PARAMS");
+  sprintf(#st, "PATTERN %d  %s", pat + 1, slider5 > 0.5 ? "SEQ ALL PARAMS" : "LIVE PARAMS");
 );
 setcol(150, 150, 150); gfx_setfont(5); textAt(15, 172, 190, 14, #st, 0);
 
