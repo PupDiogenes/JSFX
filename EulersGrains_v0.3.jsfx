@@ -1,0 +1,986 @@
+desc:Euler's Grains (beta 0.3) - MIDI granular synthesizer
+// version: 0.3 beta (2026-12-11)
+//   - GUI fully decoupled from audio: the GUI only writes sliders and a load request, and only
+//     reads a snapshot the audio publishes each block (fixes the creeping-volume bug)
+//   - GUI scales with the window; right-click a knob to type a value
+//   - Density in Hz up to 8 kHz, sub-sample grain timing, size down to 0.5 ms
+//   - Spray on size, density, cutoff, resonance; key tracking on density and cutoff
+//   - Masking: Mask amount + Mask type (Random <-> Pattern)
+//
+// QUICK START
+//   Drop an audio file (WAV) onto the waveform area. Play MIDI notes.
+//   Knobs: drag up/down (Shift = fine), double-click = default, wheel, right-click = type a value
+//   (Enter = set, Esc = cancel; Hz values accept a k suffix, e.g. 2.5k). Menus: click.
+//   Drag the S / E flags (top of waveform) to set the region; click/drag elsewhere = position.
+//
+// SOURCE   Position, Scan (100% = real time, 0 = frozen), Spray (position jitter, % of region).
+// GRAIN    Size, Density (grains per second per note), Shape (0 = Hann, 100 = rectangle), Reverse,
+//          and sprays: size (+/-%), density (timing jitter), pitch (cents), pan.
+//          Pan: stereo samples are balanced, mono samples are panned.
+// FILTER   Resonant 12 dB low-pass on every grain, with key tracking, a per-grain rise/fall
+//          envelope (Env amount in octaves, peaking at Env peak), and cutoff/resonance spray.
+// PITCH    Root, key tracking, transpose, detune; Dens. track makes the grain rate follow the
+//          keyboard (100% = one octave doubles density), so audio-rate densities play in tune.
+// MASK     Mask = share of grains removed. Mask type 0 = random drops, 100 = a fixed, evenly
+//          spread 16-step pattern; in between, each grain uses one or the other at random.
+// OUTPUT   Max grains caps simultaneous grains (all notes); when full the oldest fades out (3 ms).
+
+slider1:0<0,100,0.001>-Start (%)
+slider2:100<0,100,0.001>-End (%)
+slider3:50<0,100,0.01>-Position (%)
+slider4:0<-200,200,0.1>-Scan (%)
+slider5:0<0,100,0.1>-Spray (%)
+slider6:80<0.5,1000,0.01>-Grain size (ms)
+slider7:40<1,8000,0.01>-Density (Hz)
+slider8:0<0,100,1>-Shape
+slider9:0<0,1200,1>-Pitch spray (ct)
+slider10:0<0,100,1>-Pan spread (%)
+slider11:0<0,100,1>-Reverse (%)
+slider12:0<0,1,1{Off,On}>-Filter
+slider13:20000<20,20000,0.1>-Cutoff (Hz)
+slider14:0<0,100,0.1>-Resonance (%)
+slider15:0<-8,8,0.01>-Filter env (oct)
+slider16:20<0,100,1>-Env peak (%)
+slider17:60<0,127,1>-Root note
+slider18:0<0,1,1{On,Off}>-Key tracking
+slider19:0<-48,48,1>-Transpose (st)
+slider20:0<-100,100,1>-Detune (ct)
+slider21:5<0,5000,0.1>-Attack (ms)
+slider22:500<1,10000,1>-Decay (ms)
+slider23:100<0,100,0.1>-Sustain (%)
+slider24:200<1,10000,1>-Release (ms)
+slider25:50<0,100,1>-Velocity (%)
+slider26:0<-60,12,0.1>-Volume (dB)
+slider27:8<1,16,1>-Voices
+slider28:64<8,256,1>-Max grains
+slider29:0<0,100,1>-Size spray (%)
+slider30:0<0,100,1>-Density spray (%)
+slider31:0<0,4,0.01>-Cutoff spray (oct)
+slider32:0<0,100,1>-Resonance spray (%)
+slider33:0<0,100,1>-Density key track (%)
+slider34:0<0,100,1>-Cutoff key track (%)
+slider35:0<0,100,1>-Mask (%)
+slider36:0<0,100,1>-Mask type (rnd-pat)
+
+options:maxmem=33554432
+
+in_pin:none
+out_pin:Left
+out_pin:Right
+
+@init
+ext_noinit = 1;
+
+// ---------- memory layout ----------
+NV = 16; VS = 16; VOICE = 0;          // voices                       0 .. 255
+EV = 512; EVMAX = 250;                // block MIDI events            512 .. 1511
+GS = 24; GPOOL = 320; GR = 2048;      // grain pool                   2048 .. 9727
+ACT = 10240; FREE = 10752;            // active list, free stack
+CT = 11264; CTS = 16;                 // GUI control table (GUI only)
+PEAK = 12288; PKMAX = 4000;           // waveform peaks (GUI only)    .. 20287
+DSP = 21000; DSY = 21400; DVP = 21800;// display snapshot (audio writes, GUI reads)
+SMP = 163840;                         // sample data (interleaved)
+SMPMAX = 33554432 - SMP - 64;
+
+// voice fields
+V_ON = 0; V_NOTE = 1; V_VEL = 2; V_STAGE = 3; V_ENV = 4; V_SCAN = 5; V_ACC = 6;
+V_AGE = 7; V_GEN = 8; V_SUSP = 9; V_STEP = 10; V_INT = 11; V_DENS = 12;
+
+// grain fields
+G_POS = 0; G_INC = 1; G_T = 2; G_LEN = 3; G_L = 4; G_R = 5; G_V = 6; G_GEN = 7;
+G_FD = 8; G_FG = 9; G_VENV = 10; G_EDGE = 11; G_AMP = 12; G_CUT = 13;
+G_I1L = 14; G_I2L = 15; G_I1R = 16; G_I2R = 17; G_A1 = 18; G_A2 = 19; G_A3 = 20;
+G_K = 21; G_CNT = 22; G_COMP = 23;
+
+!inited ? (
+  inited = 1;
+  srcRate = srate; nch = 1; frames = 0; loaded = 0;
+);
+
+// ===== everything in @init is audio-side; the GUI never calls these functions =====
+
+function reset_grains() local(i)
+(
+  nact = 0; nlive = 0; nfree = GPOOL; i = 0;
+  loop(GPOOL, FREE[i] = GPOOL - 1 - i; i += 1; );
+);
+reset_grains();
+
+function wrapf(x, m) ( m > 0 ? x - floor(x / m) * m : 0; );
+function sat(x) local(e) ( e = exp(2 * min(20, x)); (e - 1) / (e + 1); );
+
+// cubic (Catmull-Rom) read of both channels into oL / oR
+function rd2(pos) local(i, f, mx, i0, i1, i2, i3, a, b, c, d)
+(
+  i = floor(pos); f = pos - i; mx = frames - 1;
+  i0 = SMP + max(0, min(mx, i - 1)) * nch;
+  i1 = SMP + max(0, min(mx, i)) * nch;
+  i2 = SMP + max(0, min(mx, i + 1)) * nch;
+  i3 = SMP + max(0, min(mx, i + 2)) * nch;
+  a = i0[0]; b = i1[0]; c = i2[0]; d = i3[0];
+  oL = b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - d + f * (3 * (b - c) + d - a)));
+  nch > 1 ? (
+    a = i0[1]; b = i1[1]; c = i2[1]; d = i3[1];
+    oR = b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - d + f * (3 * (b - c) + d - a)));
+  ) : (
+    oR = oL;
+  );
+);
+
+function update_region()
+(
+  reg0 = floor(min(slider1, slider2 - 0.01) * 0.01 * frames);
+  reg1 = floor(max(slider2, slider1 + 0.01) * 0.01 * frames);
+  reg1 <= reg0 ? (reg1 = reg0 + 1);
+  reglen = reg1 - reg0;
+);
+
+// grain rate for a voice (density key tracking)
+function voice_rate(vp) local(d)
+(
+  d = slider7 * 2 ^ ((vp[V_NOTE] - slider17) / 12 * slider33 * 0.01);
+  d = max(0.1, min(srate * 0.5, d));
+  vp[V_DENS] = d; vp[V_INT] = srate / d;
+);
+
+// masking: 1 = play this grain, 0 = drop it
+function mask_keep(step) local(pat, rnd)
+(
+  mamt <= 0 ? 1 : (
+    pat = floor((step + 1) * mkeep / 16) > floor(step * mkeep / 16);
+    rnd = rand(1) >= mamt;
+    rand(1) < mtype ? pat : rnd;
+  );
+);
+
+// ---------- grains ----------
+function g_remove(j) local(gi)
+(
+  gi = ACT[j];
+  GR[gi * GS + G_FD] == 0 ? (nlive -= 1);
+  FREE[nfree] = gi; nfree += 1;
+  nact -= 1; ACT[j] = ACT[nact];
+);
+
+// detach a grain from its voice and fade it out
+function g_fade(gq) local(vq)
+(
+  gq[G_FD] == 0 ? (
+    gq[G_FD] = 1; nlive -= 1;
+    gq[G_V] >= 0 ? (
+      vq = VOICE + gq[G_V] * VS;
+      gq[G_VENV] = (vq[V_ON] && vq[V_GEN] == gq[G_GEN]) ? vq[V_ENV] * vq[V_VEL] : 0;
+      gq[G_V] = -1;
+    );
+  );
+);
+
+function voice_fade_grains(vi) local(j, gq)
+(
+  j = 0;
+  loop(nact, gq = GR + ACT[j] * GS; gq[G_V] == vi ? g_fade(gq); j += 1; );
+);
+
+function spawn(vi, frac) local(vq, j, best, bt, gq, gi, nt, semis, inc, lenms, len, center, p, ov, r)
+(
+  vq = VOICE + vi * VS;
+  // cap reached: fade out the oldest live grain
+  nlive >= gcap ? (
+    best = -1; bt = -1; j = 0;
+    loop(nact,
+      gq = GR + ACT[j] * GS;
+      (gq[G_FD] == 0 && gq[G_T] > bt) ? ( bt = gq[G_T]; best = j; );
+      j += 1;
+    );
+    best >= 0 ? g_fade(GR + ACT[best] * GS);
+  );
+  // no free slot: drop the most-faded grain outright
+  nfree <= 0 ? (
+    best = -1; bt = 2; j = 0;
+    loop(nact,
+      gq = GR + ACT[j] * GS;
+      (gq[G_FD] && gq[G_FG] < bt) ? ( bt = gq[G_FG]; best = j; );
+      j += 1;
+    );
+    best >= 0 ? g_remove(best);
+  );
+  nfree > 0 ? (
+    nfree -= 1; gi = FREE[nfree];
+    ACT[nact] = gi; nact += 1; nlive += 1;
+    gq = GR + gi * GS;
+
+    nt = vq[V_NOTE] - slider17;
+    semis = (slider18 == 0 ? nt : 0) + slider19 + slider20 * 0.01
+            + slider9 * 0.01 * (rand(2) - 1);
+    inc = 2 ^ (semis / 12) * base;
+    rand(100) < slider11 ? (inc = -inc);
+    lenms = max(0.5, slider6 * max(0.05, 1 + slider29 * 0.01 * (rand(2) - 1)));
+    len = max(4, lenms * 0.001 * srate);
+    center = reg0 + wrapf(slider3 * 0.01 * reglen + vq[V_SCAN]
+             + slider5 * 0.01 * reglen * (rand(1) - 0.5), reglen);
+
+    // frac = how far into this sample the grain really began (sub-sample onset)
+    gq[G_POS] = center - inc * len * 0.5 + inc * frac;
+    gq[G_INC] = inc; gq[G_T] = frac; gq[G_LEN] = len;
+    p = slider10 * 0.01 * (rand(2) - 1);
+    nch > 1 ? (
+      gq[G_L] = min(1, 1 - p); gq[G_R] = min(1, 1 + p);
+    ) : (
+      gq[G_L] = cos((p + 1) * $pi * 0.25) * 1.41421356; gq[G_R] = sin((p + 1) * $pi * 0.25) * 1.41421356;
+    );
+    gq[G_V] = vi; gq[G_GEN] = vq[V_GEN];
+    gq[G_FD] = 0; gq[G_FG] = 1; gq[G_VENV] = 0;
+    gq[G_EDGE] = max(0, 1 - slider8 * 0.01) * 0.5;
+    // worst case: grains add in phase, so normalize by the summed window level
+    ov = vq[V_DENS] * slider6 * 0.001 * (1 - gq[G_EDGE]);
+    gq[G_AMP] = 1 / max(1, min(ov, gcap));
+    gq[G_CUT] = slider13 * 2 ^ (nt / 12 * slider34 * 0.01) * 2 ^ (slider31 * (rand(2) - 1));
+    r = max(0, min(100, slider14 + slider32 * (rand(2) - 1))) * 0.01;
+    gq[G_K] = 2 - 1.85 * r;
+    gq[G_COMP] = 1 / (1 + 2 * r);
+    gq[G_CNT] = 0;
+    gq[G_I1L] = 0; gq[G_I2L] = 0; gq[G_I1R] = 0; gq[G_I2R] = 0;
+  );
+);
+
+// ---------- voices ----------
+function voice_off(vq) ( vq[V_STAGE] = 3; vq[V_SUSP] = 0; );
+
+function note_on(n, v) local(i, vq, best, ba, nv)
+(
+  nv = max(1, min(NV, slider27));
+  // first free voice, else steal the oldest
+  best = -1; i = 0;
+  while (best < 0 && i < nv) ( !VOICE[i * VS + V_ON] ? (best = i); i += 1; );
+  best < 0 ? (
+    ba = -1; i = 0;
+    loop(nv, vq = VOICE + i * VS; vq[V_AGE] > ba ? ( ba = vq[V_AGE]; best = i; ); i += 1; );
+  );
+  best >= 0 ? (
+    vq = VOICE + best * VS;
+    vq[V_ON] ? voice_fade_grains(best);
+    vq[V_ON] = 1; vq[V_NOTE] = n;
+    vq[V_VEL] = 1 - velsens * (1 - v / 127);
+    vq[V_STAGE] = 1; vq[V_ENV] = 0; vq[V_SCAN] = 0; vq[V_ACC] = 1;
+    vq[V_AGE] = 0; vq[V_GEN] += 1; vq[V_SUSP] = 0; vq[V_STEP] = 0;
+    voice_rate(vq);
+  );
+);
+
+function note_off(n) local(i, vq)
+(
+  i = 0;
+  loop(NV,
+    vq = VOICE + i * VS;
+    (vq[V_ON] && vq[V_NOTE] == n && vq[V_STAGE] < 3) ? (
+      sustain ? (vq[V_SUSP] = 1) : voice_off(vq);
+    );
+    i += 1;
+  );
+);
+
+function handle_event(st, n, v) local(i, vq)
+(
+  (st == 144 && v > 0) ? note_on(n, v) : (
+  (st == 128 || st == 144) ? note_off(n) : (
+  st == 176 ? (
+    n == 64 ? (
+      sustain = v >= 64;
+      !sustain ? (
+        i = 0;
+        loop(NV, vq = VOICE + i * VS; (vq[V_ON] && vq[V_SUSP]) ? voice_off(vq); i += 1; );
+      );
+    ) : (
+      i = 0;
+      loop(NV, vq = VOICE + i * VS; vq[V_ON] ? voice_off(vq); i += 1; );
+    );
+  )));
+);
+
+// ---------- loading (audio thread only, between blocks) ----------
+function load_file(reset) local(h, ch, sr, av, n, i, chunk, k)
+(
+  loaded = 0;
+  memset(VOICE, 0, NV * VS);
+  reset_grains();
+  strcpy(#status, "");
+  h = file_open(#path);
+  h >= 0 ? (
+    ch = 0; sr = 0;
+    file_riff(h, ch, sr);
+    (ch > 0 && sr > 0) ? (
+      av = file_avail(h);
+      n = floor(min(av, SMPMAX) / ch) * ch;
+      file_mem(h, SMP, n);
+      frames = n / ch;
+      av > SMPMAX ? strcpy(#status, "File truncated: too long for memory");
+      ch > 2 ? (
+        i = 0;
+        loop(ceil(frames / 65536),
+          chunk = min(65536, frames - i);
+          loop(chunk, k = SMP + i * ch; SMP[i * 2] = k[0]; SMP[i * 2 + 1] = k[1]; i += 1; );
+        );
+        ch = 2;
+      );
+      nch = ch; srcRate = sr;
+      reset ? (
+        slider1 = 0; slider2 = 100;
+        sliderchange(slider1); sliderchange(slider2);
+      );
+      update_region();
+      i = strlen(#path) - 1;
+      while (i >= 0 && str_getchar(#path, i) != '/' && str_getchar(#path, i) != '\\') ( i -= 1; );
+      strcpy_substr(#fname, #path, i + 1);
+      strcpy(#lpath, #path);
+      frames > 0 ? ( loaded = 1; data_ver += 1; ) : strcpy(#status, "File is empty");
+    ) : (
+      strcpy(#status, "Could not read audio from that file (try WAV)");
+    );
+    file_close(h);
+  ) : (
+    strcpy(#status, "Could not open file");
+  );
+);
+
+@slider
+update_region();
+
+@block
+// load requests (from the GUI or from project recall) are carried out here, in the audio thread
+load_req ? ( load_req = 0; strcpy(#path, #path_req); load_file(1); );
+want_load ? ( want_load = 0; load_file(0); );
+srcRate <= 0 ? (srcRate = srate);
+base = srcRate / srate;
+update_region();
+
+atk_inc = 1 / (max(0.5, slider21) * 0.001 * srate);
+dec_c = exp(-6.907755 / (max(1, slider22) * 0.001 * srate));
+sus = slider23 * 0.01;
+rel_c = exp(-6.907755 / (max(1, slider24) * 0.001 * srate));
+master = exp(slider26 * 0.1151292546);
+velsens = slider25 * 0.01;
+gcap = slider28;
+scan_inc = slider4 * 0.01 * base;
+fade_step = 1 / (0.003 * srate);
+filt_on = slider12;
+fenv_amt = slider15;
+fpk = max(0.001, min(0.999, slider16 * 0.01));
+fmax = srate * 0.45;
+dspray = slider30 * 0.01;
+mamt = slider35 * 0.01;
+mtype = slider36 * 0.01;
+mkeep = floor(16 * (1 - mamt) + 0.5);
+
+// follow density / key-track changes on held notes
+bi = 0;
+loop(NV, bv = VOICE + bi * VS; bv[V_ON] ? voice_rate(bv); bi += 1; );
+
+// publish a display snapshot for the GUI (the GUI reads only these)
+bi = 0;
+loop(min(nact, 400),
+  bv = ACT[bi];
+  DSP[bi] = GR[bv * GS + G_POS]; DSY[bi] = bv % 24;
+  bi += 1;
+);
+ds_n = min(nact, 400);
+ds_live = nlive;
+bi = 0;
+loop(NV,
+  bv = VOICE + bi * VS;
+  DVP[bi] = bv[V_ON] ? reg0 + wrapf(slider3 * 0.01 * reglen + bv[V_SCAN], reglen) : -1;
+  bi += 1;
+);
+ds_reg0 = reg0; ds_reg1 = reg1;
+
+evn = 0;
+while (midirecv(mo, m1, m2, m3)) (
+  ms = m1 & 240;
+  (evn < EVMAX && (ms == 144 || ms == 128 || (ms == 176 && (m2 == 64 || m2 == 120 || m2 == 123)))) ? (
+    EV[evn * 4] = mo; EV[evn * 4 + 1] = ms; EV[evn * 4 + 2] = m2; EV[evn * 4 + 3] = m3;
+    evn += 1;
+  ) : (
+    midisend(mo, m1, m2, m3);
+  );
+);
+evi = 0; bpos = 0;
+
+@sample
+spl0 = 0; spl1 = 0;
+while (evi < evn && EV[evi * 4] <= bpos) (
+  handle_event(EV[evi * 4 + 1], EV[evi * 4 + 2], EV[evi * 4 + 3]);
+  evi += 1;
+);
+
+loaded ? (
+  // voices: envelope, scan, grain scheduling
+  vi = 0;
+  loop(NV,
+    vp = VOICE + vi * VS;
+    vp[V_ON] ? (
+      st = vp[V_STAGE];
+      st == 1 ? (
+        vp[V_ENV] += atk_inc;
+        vp[V_ENV] >= 1 ? ( vp[V_ENV] = 1; vp[V_STAGE] = 2; );
+      ) : (
+        st == 2 ? (
+          vp[V_ENV] = sus + (vp[V_ENV] - sus) * dec_c;
+        ) : (
+          vp[V_ENV] *= rel_c;
+          vp[V_ENV] < 0.0001 ? ( vp[V_ON] = 0; );
+        );
+      );
+      vp[V_ON] ? (
+        vp[V_ACC] -= 1;
+        nsp = 0;
+        while (vp[V_ACC] <= 0 && nsp < 4) (
+          mstep = vp[V_STEP]; vp[V_STEP] = (mstep + 1) % 16;
+          mask_keep(mstep) ? spawn(vi, -vp[V_ACC]);
+          vp[V_ACC] += vp[V_INT] * max(0.05, 1 + dspray * (rand(2) - 1));
+          nsp += 1;
+        );
+        vp[V_ACC] < 0 ? (vp[V_ACC] = 0);
+        vp[V_SCAN] = wrapf(vp[V_SCAN] + scan_inc, reglen);
+        vp[V_AGE] += 1;
+      );
+    );
+    vi += 1;
+  );
+
+  // grains
+  j = 0;
+  while (j < nact) (
+    gp = GR + ACT[j] * GS;
+    dead = 0;
+    gv = gp[G_V];
+    gv >= 0 ? (
+      vp = VOICE + gv * VS;
+      (vp[V_ON] && vp[V_GEN] == gp[G_GEN]) ? ( env = vp[V_ENV] * vp[V_VEL]; ) : ( dead = 1; );
+    ) : (
+      env = gp[G_VENV];
+      gp[G_FG] -= fade_step;
+      gp[G_FG] <= 0 ? (dead = 1);
+    );
+    t = gp[G_T] / gp[G_LEN];
+    t >= 1 ? (dead = 1);
+    dead ? ( g_remove(j); ) : (
+      e = gp[G_EDGE];
+      w = e <= 0.0005 ? 1 : (
+        t < e ? 0.5 - 0.5 * cos($pi * t / e) : (
+        t > 1 - e ? 0.5 - 0.5 * cos($pi * (1 - t) / e) : 1));
+      rd2(gp[G_POS]);
+      filt_on ? (
+        gp[G_CNT] -= 1;
+        gp[G_CNT] <= 0 ? (
+          gp[G_CNT] = 16;
+          fe = t < fpk ? t / fpk : (1 - t) / (1 - fpk);
+          fc = max(10, min(fmax, gp[G_CUT] * 2 ^ (fenv_amt * fe)));
+          g = tan($pi * fc / srate);
+          gp[G_A1] = 1 / (1 + g * (g + gp[G_K])); gp[G_A2] = g * gp[G_A1]; gp[G_A3] = g * gp[G_A2];
+        );
+        a1 = gp[G_A1]; a2 = gp[G_A2]; a3 = gp[G_A3];
+        v3 = oL - gp[G_I2L];
+        v1 = a1 * gp[G_I1L] + a2 * v3;
+        v2 = gp[G_I2L] + a2 * gp[G_I1L] + a3 * v3;
+        gp[G_I1L] = 2 * v1 - gp[G_I1L]; gp[G_I2L] = 2 * v2 - gp[G_I2L];
+        oL = v2;
+        v3 = oR - gp[G_I2R];
+        v1 = a1 * gp[G_I1R] + a2 * v3;
+        v2 = gp[G_I2R] + a2 * gp[G_I1R] + a3 * v3;
+        gp[G_I1R] = 2 * v1 - gp[G_I1R]; gp[G_I2R] = 2 * v2 - gp[G_I2R];
+        oR = v2;
+        // guard: a blown-up filter resets instead of killing the track
+        (abs(oL) + abs(oR) > 64 || oL != oL || oR != oR) ? (
+          gp[G_I1L] = 0; gp[G_I2L] = 0; gp[G_I1R] = 0; gp[G_I2R] = 0; oL = 0; oR = 0;
+        );
+        oL *= gp[G_COMP]; oR *= gp[G_COMP];
+      );
+      amp = w * env * gp[G_AMP] * gp[G_FG];
+      spl0 += oL * amp * gp[G_L];
+      spl1 += oR * amp * gp[G_R];
+      gp[G_POS] += gp[G_INC];
+      gp[G_T] += 1;
+      j += 1;
+    );
+  );
+  spl0 *= master; spl1 *= master;
+  // output soft limiter: transparent below ~-3 dBFS, never exceeds 1
+  spl0 = abs(spl0) < 0.7 ? spl0 : sign(spl0) * (0.7 + 0.3 * sat((abs(spl0) - 0.7) / 0.3));
+  spl1 = abs(spl1) < 0.7 ? spl1 : sign(spl1) * (0.7 + 0.3 * sat((abs(spl1) - 0.7) / 0.3));
+  spl0 != spl0 ? (spl0 = 0);
+  spl1 != spl1 ? (spl1 = 0);
+);
+bpos += 1;
+
+@serialize
+sver = 3;
+file_var(0, sver);
+file_string(0, #path);
+file_avail(0) >= 0 ? (
+  (strlen(#path) > 0 && (!loaded || strcmp(#path, #lpath) != 0)) ? ( want_load = 1; );
+);
+
+@gfx 960 560
+// ===== GUI: its own functions and u-prefixed variables only. It writes nothing but sliders
+// ===== (plus a load request), and reads only the snapshot published in @block.
+
+function u_f2x(f) ( uX0 + f / max(1, frames) * uWW; );
+function u_x2f(x) ( (x - uX0) / max(1, uWW) * frames; );
+function u_wrapf(x, m) ( m > 0 ? x - floor(x / m) * m : 0; );
+
+function u_mono(i) local(k)
+(
+  k = SMP + floor(i) * nch;
+  nch > 1 ? (k[0] + k[1]) * 0.5 : k[0];
+);
+
+function u_flag(x, y, s)
+(
+  gfx_set(0.08, 0.08, 0.08, 1); gfx_rect(x, y, 14 * uS, 14 * uS, 1);
+  gfx_set(1, 1, 1, 1); gfx_x = x + 3 * uS; gfx_y = y + 1 * uS; gfx_drawstr(s);
+);
+
+function u_notename(n) local(k, o, s)
+(
+  k = n % 12; o = floor(n / 12) - 1;
+  s = k == 0 ? "C" : (k == 1 ? "C#" : (k == 2 ? "D" : (k == 3 ? "D#" : (k == 4 ? "E" : (k == 5 ? "F" :
+      (k == 6 ? "F#" : (k == 7 ? "G" : (k == 8 ? "G#" : (k == 9 ? "A" : (k == 10 ? "A#" : "B"))))))))));
+  sprintf(#unn, "%s%d", s, o);
+);
+
+function u_peaks(w) local(c, a, b, i, mn, mx, x, step)
+(
+  c = 0;
+  loop(w,
+    a = floor(c * frames / w); b = floor((c + 1) * frames / w);
+    b <= a ? (b = a + 1);
+    mn = 0; mx = 0;
+    step = max(1, floor((b - a) / 256));
+    i = a;
+    while (i < b) ( x = u_mono(i); mn = min(mn, x); mx = max(mx, x); i += step; );
+    PEAK[c * 2] = mn; PEAK[c * 2 + 1] = mx;
+    c += 1;
+  );
+);
+
+// control table fields: 0 slider#, 1 type (0 knob, 1 menu), 2 min, 3 max, 4 default, 5 step,
+//   6 decimals, 7 unit, 8 label, 9 menu items, 10 display kind, 11-14 x y w h, 15 log scale
+// display kinds: 0 number, 1 note, 3 0 = Off, 4 Hz (auto), 5 ms (auto), 6 mask type
+function u_addc(sl, ty, mn, mx, df, st, dec, unit, lab, items, kind, lg) local(k)
+(
+  k = CT + unctl * CTS;
+  k[0] = sl; k[1] = ty; k[2] = mn; k[3] = mx; k[4] = df; k[5] = st; k[6] = dec;
+  k[7] = unit; k[8] = lab; k[9] = items; k[10] = kind; k[13] = 0; k[15] = lg;
+  unctl += 1;
+  unctl - 1;
+);
+
+function u_norm(k, v) ( k[15] ? log(max(k[2], v) / k[2]) / log(k[3] / k[2]) : (v - k[2]) / (k[3] - k[2]); );
+function u_denorm(k, n)
+(
+  n = max(0, min(1, n));
+  k[15] ? k[2] * (k[3] / k[2]) ^ n : k[2] + n * (k[3] - k[2]);
+);
+
+function u_menu_item(items, idx) local(i, n, c, cur, st)
+(
+  n = strlen(items); i = 0; cur = 0; st = 0;
+  strcpy(#umi, "");
+  loop(n + 1,
+    c = i < n ? str_getchar(items, i) : 124;
+    c == 124 ? (
+      cur == idx ? strcpy_substr(#umi, items, st, i - st);
+      cur += 1; st = i + 1;
+    );
+    i += 1;
+  );
+);
+
+function u_menu_build(items, sel) local(i, n, c, cur)
+(
+  n = strlen(items); i = 0; cur = 0;
+  strcpy(#umb, sel == 0 ? "!" : "");
+  loop(n,
+    c = str_getchar(items, i);
+    c == 124 ? (
+      cur += 1; strcat(#umb, "|"); cur == sel ? strcat(#umb, "!");
+    ) : (
+      strcpy_substr(#uch, items, i, 1); strcat(#umb, #uch);
+    );
+    i += 1;
+  );
+);
+
+function u_fmt(id, v) local(k, kind, dec)
+(
+  k = CT + id * CTS; kind = k[10]; dec = k[6];
+  kind == 1 ? ( u_notename(floor(v + 0.5)); strcpy(#uvs, #unn); ) : (
+  kind == 4 ? (
+    v >= 1000 ? sprintf(#uvs, "%.2fk", v / 1000) : (
+    v >= 100 ? sprintf(#uvs, "%d Hz", floor(v + 0.5)) : (
+    v >= 10 ? sprintf(#uvs, "%.1f Hz", v) : sprintf(#uvs, "%.2f Hz", v)));
+  ) : (
+  kind == 5 ? (
+    v >= 100 ? sprintf(#uvs, "%d ms", floor(v + 0.5)) : (
+    v >= 10 ? sprintf(#uvs, "%.1f ms", v) : sprintf(#uvs, "%.2f ms", v));
+  ) : (
+  kind == 6 ? (
+    v < 0.5 ? strcpy(#uvs, "Random") : (v > 99.5 ? strcpy(#uvs, "Pattern") : sprintf(#uvs, "%d%% pat", floor(v + 0.5)));
+  ) : (
+  (kind == 3 && v < 0.5) ? strcpy(#uvs, "Off") : (
+    dec == 0 ? sprintf(#uvs, "%d%s", floor(v + 0.5), k[7]) : (
+    dec == 1 ? sprintf(#uvs, "%.1f%s", v, k[7]) : sprintf(#uvs, "%.2f%s", v, k[7]));
+  )))));
+);
+
+function u_set(id, v) local(k)
+(
+  k = CT + id * CTS;
+  v = max(k[2], min(k[3], v));
+  v = max(k[2], min(k[3], floor(v / k[5] + 0.5) * k[5]));
+  slider(k[0]) = v;
+  slider_automate(slider(k[0]));
+);
+
+// parse #uebuf: digits, one '.', leading '-', optional k suffix (x1000); returns 1 if valid
+function u_parse() local(i, n, c, neg, frac, dv, any)
+(
+  n = strlen(#uebuf); i = 0; neg = 0; frac = 0; dv = 1; any = 0; uparsed = 0;
+  loop(n,
+    c = str_getchar(#uebuf, i);
+    (c == '-' && i == 0) ? (neg = 1) : (
+    c == '.' ? (frac = 1) : (
+    (c >= '0' && c <= '9') ? (
+      any = 1;
+      frac ? ( dv *= 0.1; uparsed += (c - '0') * dv; ) : ( uparsed = uparsed * 10 + (c - '0'); );
+    ) : (
+    (c == 'k' || c == 'K') ? (uparsed *= 1000);
+    )));
+    i += 1;
+  );
+  neg ? (uparsed = -uparsed);
+  any;
+);
+
+function u_txt_center(s, cx, y) local(w, h)
+(
+  gfx_measurestr(s, w, h);
+  gfx_x = floor(cx - w / 2); gfx_y = y; gfx_drawstr(s);
+);
+
+function u_cell(id, x, y, w, dim) local(k, v, cx, cy, r, a, bx, by, bw, ink, tw, th)
+(
+  k = CT + id * CTS;
+  k[11] = x; k[12] = y; k[13] = w; k[14] = 56 * uS;
+  v = slider(k[0]);
+  ink = dim ? 0.62 : 0.08;
+  gfx_setfont(2);
+  gfx_set(ink, ink, ink, 1);
+  u_txt_center(k[8], x + w / 2, y + 1 * uS);
+  k[1] == 1 ? (
+    bx = x + 5 * uS; by = y + 19 * uS; bw = w - 10 * uS;
+    gfx_set(1, 1, 1, 1); gfx_rect(bx, by, bw, 20 * uS, 1);
+    gfx_set(ink, ink, ink, 1); gfx_rect(bx, by, bw, 20 * uS, 0);
+    u_menu_item(k[9], v);
+    gfx_x = bx + 5 * uS; gfx_y = by + 4 * uS; gfx_drawstr(#umi);
+    gfx_triangle(bx + bw - 12 * uS, by + 8 * uS, bx + bw - 5 * uS, by + 8 * uS, bx + bw - 8.5 * uS, by + 13 * uS);
+  ) : (
+    cx = x + w / 2; cy = y + 30 * uS; r = 11 * uS;
+    gfx_set(1, 1, 1, 1); gfx_circle(cx, cy, r, 1, 1);
+    gfx_set(ink, ink, ink, 1); gfx_circle(cx, cy, r, 0, 1);
+    a = (-0.75 + 1.5 * u_norm(k, v)) * $pi;
+    gfx_line(cx, cy, cx + sin(a) * r, cy - cos(a) * r, 1);
+    gfx_line(cx + sin(-0.75 * $pi) * (r + 2 * uS), cy - cos(-0.75 * $pi) * (r + 2 * uS),
+             cx + sin(-0.75 * $pi) * (r + 5 * uS), cy - cos(-0.75 * $pi) * (r + 5 * uS), 1);
+    gfx_line(cx + sin(0.75 * $pi) * (r + 2 * uS), cy - cos(0.75 * $pi) * (r + 2 * uS),
+             cx + sin(0.75 * $pi) * (r + 5 * uS), cy - cos(0.75 * $pi) * (r + 5 * uS), 1);
+    id == uedit ? (
+      // inline text entry
+      gfx_measurestr("00000000", tw, th);
+      bx = cx - tw / 2 - 3 * uS; by = y + 43 * uS;
+      gfx_set(1, 1, 0.85, 1); gfx_rect(bx, by, tw + 6 * uS, th + 2 * uS, 1);
+      gfx_set(0, 0, 0, 1); gfx_rect(bx, by, tw + 6 * uS, th + 2 * uS, 0);
+      strcpy(#uetmp, #uebuf); strcat(#uetmp, "|");
+      gfx_x = bx + 3 * uS; gfx_y = by + 1 * uS; gfx_drawstr(#uetmp);
+    ) : (
+      u_fmt(id, v);
+      u_txt_center(#uvs, cx, y + 44 * uS);
+    );
+  );
+);
+
+function u_panel(x, y, w, h, title, dim, c0, c1, c2, c3, c4, c5, c6, c7) local(cw, ink)
+(
+  ink = dim ? 0.62 : 0.08;
+  gfx_set(1, 1, 1, 1); gfx_rect(x, y, w, h, 1);
+  gfx_set(ink, ink, ink, 1); gfx_rect(x, y, w, h, 0);
+  gfx_setfont(3); gfx_x = x + 8 * uS; gfx_y = y + 5 * uS; gfx_drawstr(title);
+  gfx_line(x + 8 * uS, y + 21 * uS, x + w - 8 * uS, y + 21 * uS);
+  cw = (w - 8 * uS) / 4;
+  c0 >= 0 ? u_cell(c0, x + 4 * uS, y + 26 * uS, cw, dim);
+  c1 >= 0 ? u_cell(c1, x + 4 * uS + cw, y + 26 * uS, cw, dim);
+  c2 >= 0 ? u_cell(c2, x + 4 * uS + cw * 2, y + 26 * uS, cw, dim);
+  c3 >= 0 ? u_cell(c3, x + 4 * uS + cw * 3, y + 26 * uS, cw, dim);
+  c4 >= 0 ? u_cell(c4, x + 4 * uS, y + 84 * uS, cw, dim);
+  c5 >= 0 ? u_cell(c5, x + 4 * uS + cw, y + 84 * uS, cw, dim);
+  c6 >= 0 ? u_cell(c6, x + 4 * uS + cw * 2, y + 84 * uS, cw, dim);
+  c7 >= 0 ? u_cell(c7, x + 4 * uS + cw * 3, y + 84 * uS, cw, dim);
+);
+
+function u_hit(mx, my) local(i, k, r)
+(
+  r = -1; i = 0;
+  loop(unctl,
+    k = CT + i * CTS;
+    (k[13] > 0 && mx >= k[11] && mx < k[11] + k[13] && my >= k[12] && my < k[12] + k[14]) ? (r = i);
+    i += 1;
+  );
+  r;
+);
+
+!uinit ? (
+  uinit = 1; unctl = 0; uedit = -1;
+  //                 sl ty  min   max   def   step  dec unit  label          items        kind log
+  uc_start = u_addc(1, 0, 0, 100, 0, 0.001, 1, "%", "Start", "", 0, 0);
+  uc_end   = u_addc(2, 0, 0, 100, 100, 0.001, 1, "%", "End", "", 0, 0);
+  uc_pos   = u_addc(3, 0, 0, 100, 50, 0.01, 1, "%", "Position", "", 0, 0);
+  uc_scan  = u_addc(4, 0, -200, 200, 0, 0.1, 0, "%", "Scan", "", 0, 0);
+  uc_spray = u_addc(5, 0, 0, 100, 0, 0.1, 1, "%", "Spray", "", 0, 0);
+  uc_size  = u_addc(6, 0, 0.5, 1000, 80, 0.01, 2, "", "Size", "", 5, 1);
+  uc_dens  = u_addc(7, 0, 1, 8000, 40, 0.01, 2, "", "Density", "", 4, 1);
+  uc_shape = u_addc(8, 0, 0, 100, 0, 1, 0, "", "Shape", "", 0, 0);
+  uc_pspr  = u_addc(9, 0, 0, 1200, 0, 1, 0, "ct", "Pitch spray", "", 0, 0);
+  uc_pan   = u_addc(10, 0, 0, 100, 0, 1, 0, "%", "Pan spread", "", 0, 0);
+  uc_rev   = u_addc(11, 0, 0, 100, 0, 1, 0, "%", "Reverse", "", 0, 0);
+  uc_fon   = u_addc(12, 1, 0, 1, 0, 1, 0, "", "Filter", "Off|On", 0, 0);
+  uc_cut   = u_addc(13, 0, 20, 20000, 20000, 0.1, 0, "", "Cutoff", "", 4, 1);
+  uc_res   = u_addc(14, 0, 0, 100, 0, 0.1, 0, "%", "Resonance", "", 0, 0);
+  uc_fenv  = u_addc(15, 0, -8, 8, 0, 0.01, 1, "oct", "Env amount", "", 0, 0);
+  uc_fpk   = u_addc(16, 0, 0, 100, 20, 1, 0, "%", "Env peak", "", 0, 0);
+  uc_root  = u_addc(17, 0, 0, 127, 60, 1, 0, "", "Root", "", 1, 0);
+  uc_ktrk  = u_addc(18, 1, 0, 1, 0, 1, 0, "", "Key track", "On|Off", 0, 0);
+  uc_tr    = u_addc(19, 0, -48, 48, 0, 1, 0, "st", "Transpose", "", 0, 0);
+  uc_det   = u_addc(20, 0, -100, 100, 0, 1, 0, "ct", "Detune", "", 0, 0);
+  uc_att   = u_addc(21, 0, 0, 5000, 5, 0.1, 1, "ms", "Attack", "", 0, 0);
+  uc_dec   = u_addc(22, 0, 1, 10000, 500, 1, 0, "ms", "Decay", "", 0, 0);
+  uc_sus   = u_addc(23, 0, 0, 100, 100, 0.1, 0, "%", "Sustain", "", 0, 0);
+  uc_rel   = u_addc(24, 0, 1, 10000, 200, 1, 0, "ms", "Release", "", 0, 0);
+  uc_vel   = u_addc(25, 0, 0, 100, 50, 1, 0, "%", "Velocity", "", 0, 0);
+  uc_vol   = u_addc(26, 0, -60, 12, 0, 0.1, 1, "dB", "Volume", "", 0, 0);
+  uc_voc   = u_addc(27, 0, 1, 16, 8, 1, 0, "", "Voices", "", 0, 0);
+  uc_cap   = u_addc(28, 0, 8, 256, 64, 1, 0, "", "Max grains", "", 0, 0);
+  uc_sspr  = u_addc(29, 0, 0, 100, 0, 1, 0, "%", "Size spray", "", 0, 0);
+  uc_dspr  = u_addc(30, 0, 0, 100, 0, 1, 0, "%", "Dens. spray", "", 0, 0);
+  uc_cspr  = u_addc(31, 0, 0, 4, 0, 0.01, 2, "oct", "Cut. spray", "", 0, 0);
+  uc_rspr  = u_addc(32, 0, 0, 100, 0, 1, 0, "%", "Res. spray", "", 0, 0);
+  uc_dkt   = u_addc(33, 0, 0, 100, 0, 1, 0, "%", "Dens. track", "", 0, 0);
+  uc_ckt   = u_addc(34, 0, 0, 100, 0, 1, 0, "%", "Key track", "", 0, 0);
+  uc_mask  = u_addc(35, 0, 0, 100, 0, 1, 0, "%", "Mask", "", 0, 0);
+  uc_mtyp  = u_addc(36, 0, 0, 100, 0, 1, 0, "", "Mask type", "", 6, 0);
+);
+
+// ----- scale -----
+uS = max(0.6, min(gfx_w / 960, gfx_h / 560));
+gfx_clear = 15527148;
+gfx_setfont(1, "Arial", max(8, floor(14 * uS)));
+gfx_setfont(2, "Arial", max(7, floor(12 * uS)));
+gfx_setfont(3, "Arial", max(7, floor(12 * uS)), 98);
+
+// ----- file drop: request only; the audio thread loads it -----
+gfx_getdropfile(0, #udrop) ? (
+  strcpy(#path_req, #udrop);
+  gfx_getdropfile(-1);
+  load_req = 1;
+);
+
+// ----- layout -----
+uGAP = 8 * uS; uPH = 144 * uS;
+uX0 = 10 * uS; uX1 = gfx_w - 10 * uS;
+uPW = floor((gfx_w - 20 * uS - 2 * uGAP) / 3);
+uPY2 = gfx_h - 20 * uS - uPH; uPY1 = uPY2 - uGAP - uPH;
+uWT = 32 * uS; uWB = max(uWT + 40, uPY1 - 10 * uS);
+uWW = max(10, uX1 - uX0); uWH = max(10, uWB - uWT); uMID = uWT + uWH * 0.5;
+
+// GUI's own region (from sliders), used for drawing and dragging
+ureg0 = floor(min(slider1, slider2 - 0.01) * 0.01 * frames);
+ureg1 = floor(max(slider2, slider1 + 0.01) * 0.01 * frames);
+ureg1 <= ureg0 ? (ureg1 = ureg0 + 1);
+ureglen = ureg1 - ureg0;
+
+// ----- header -----
+gfx_setfont(1); gfx_set(0.08, 0.08, 0.08, 1); gfx_x = uX0; gfx_y = 9 * uS;
+loaded ? (
+  sprintf(#uhdr, "%s    %.2f s   %d ch   %d Hz    grains %d / %d",
+          #fname, frames / max(1, srcRate), nch, srcRate, ds_live, slider28);
+  gfx_drawstr(#uhdr);
+) : (
+  gfx_drawstr("Euler's Grains");
+);
+strlen(#status) > 0 ? ( gfx_set(0.75, 0.1, 0.1, 1); gfx_x = uX1 - 300 * uS; gfx_y = 9 * uS; gfx_drawstr(#status); );
+
+// ----- waveform -----
+gfx_set(1, 1, 1, 1); gfx_rect(uX0, uWT, uWW, uWH, 1);
+loaded ? (
+  (uWW != upk_w || data_ver != upk_ver) ? (
+    u_peaks(min(PKMAX, uWW)); upk_w = min(PKMAX, uWW); upk_ver = data_ver;
+  );
+  gfx_set(0, 0, 0, 0.8);
+  uc = 0;
+  loop(upk_w,
+    gfx_line(uX0 + uc, uMID - PEAK[uc * 2 + 1] * uWH * 0.46, uX0 + uc, uMID - PEAK[uc * 2] * uWH * 0.46);
+    uc += 1;
+  );
+  gfx_set(0, 0, 0, 0.15); gfx_line(uX0, uMID, uX1, uMID);
+
+  uxs = u_f2x(ureg0); uxe = u_f2x(ureg1);
+
+  gfx_set(0.93, 0.93, 0.93, 0.75);
+  gfx_rect(uX0, uWT, uxs - uX0, uWH, 1);
+  gfx_rect(uxe, uWT, uX1 - uxe, uWH, 1);
+
+  // position + spray band
+  uxp = u_f2x(ureg0 + slider3 * 0.01 * ureglen);
+  usw = slider5 * 0.01 * ureglen * uWW / max(1, frames);
+  usw > 1 ? ( gfx_set(0, 0, 0, 0.07); gfx_rect(uxp - usw / 2, uWT, usw, uWH, 1); );
+  gfx_set(0, 0, 0, 1); gfx_line(uxp, uWT, uxp, uWB);
+  gfx_setfont(1);
+  u_flag(uxp - 7 * uS, uWB - 14 * uS, "P");
+
+  gfx_set(0, 0, 0, 1); gfx_line(uxs, uWT, uxs, uWB); gfx_line(uxe, uWT, uxe, uWB);
+  u_flag(uxs, uWT, "S");
+  u_flag(uxe - 14 * uS, uWT, "E");
+
+  // live grains and scan playheads, from the audio's snapshot
+  gfx_set(0.85, 0.1, 0.1, 0.6); uc = 0;
+  loop(ds_n,
+    ugx = u_f2x(DSP[uc]); ugy = uMID - uWH * 0.3 + DSY[uc] * uWH * 0.025;
+    gfx_line(ugx, ugy, ugx, ugy + 6 * uS);
+    uc += 1;
+  );
+  gfx_set(0.85, 0.1, 0.1, 0.9); uc = 0;
+  loop(NV,
+    DVP[uc] >= 0 ? ( ugx = u_f2x(DVP[uc]); gfx_line(ugx, uWT, ugx, uWB); );
+    uc += 1;
+  );
+) : (
+  gfx_setfont(1); gfx_set(0.45, 0.45, 0.45, 1);
+  u_txt_center("Drop an audio file (WAV) here", uX0 + uWW / 2, uMID - 7 * uS);
+);
+gfx_set(0.08, 0.08, 0.08, 1); gfx_rect(uX0, uWT, uWW, uWH, 0);
+
+// ----- panels -----
+u_panel(uX0, uPY1, uPW, uPH, "SOURCE", 0, uc_start, uc_end, uc_pos, uc_scan, uc_spray, -1, -1, -1);
+u_panel(uX0 + uPW + uGAP, uPY1, uPW, uPH, "GRAIN", 0, uc_size, uc_dens, uc_shape, uc_rev, uc_sspr, uc_dspr, uc_pspr, uc_pan);
+u_panel(uX0 + 2 * (uPW + uGAP), uPY1, uPW, uPH, "FILTER (PER GRAIN)", slider12 == 0, uc_fon, uc_cut, uc_res, uc_ckt, uc_fenv, uc_fpk, uc_cspr, uc_rspr);
+u_panel(uX0, uPY2, uPW, uPH, "PITCH", 0, uc_root, uc_ktrk, uc_tr, uc_det, uc_dkt, -1, -1, -1);
+u_panel(uX0 + uPW + uGAP, uPY2, uPW, uPH, "AMP / MASK", 0, uc_att, uc_dec, uc_sus, uc_rel, uc_mask, uc_mtyp, -1, -1);
+u_panel(uX0 + 2 * (uPW + uGAP), uPY2, uPW, uPH, "OUTPUT", 0, uc_vol, uc_vel, uc_voc, uc_cap, -1, -1, -1, -1);
+
+// ----- footer -----
+gfx_setfont(2); gfx_set(0.4, 0.4, 0.4, 1); gfx_x = uX0; gfx_y = gfx_h - 15 * uS;
+gfx_drawstr("Waveform: drag S/E = region, click/drag elsewhere = position.   Knobs: drag (Shift = fine), double-click = reset, wheel, right-click = type.");
+
+// ----- keyboard: inline value entry -----
+uedit >= 0 ? (
+  while ((uch = gfx_getchar()) > 0) (
+    uch == 13 ? (
+      u_parse() ? u_set(uedit, uparsed);
+      uedit = -1;
+    ) : (
+    uch == 27 ? (
+      uedit = -1;
+    ) : (
+    uch == 8 ? (
+      strlen(#uebuf) > 0 ? strcpy_substr(#uebuf, #uebuf, 0, strlen(#uebuf) - 1);
+    ) : (
+    ((uch >= '0' && uch <= '9') || uch == '.' || uch == '-' || uch == 'k' || uch == 'K') ? (
+      strlen(#uebuf) < 12 ? ( sprintf(#uch1, "%c", uch); strcat(#uebuf, #uch1); );
+    ))));
+  );
+);
+
+// ----- mouse -----
+umb = mouse_cap & 1; urb = mouse_cap & 2; ush = mouse_cap & 8;
+upress = umb && !upmb;
+urpress = urb && !uprb;
+uinwave = mouse_x >= uX0 && mouse_x <= uX1 && mouse_y >= uWT - 4 && mouse_y <= uWB + 4;
+
+// any click ends an open text entry without changing the value
+((upress || urpress) && uedit >= 0) ? ( uedit = -1; upress = 0; urpress = 0; );
+
+(upress && uinwave && loaded) ? (
+  uhit = 3;
+  mouse_y < uWT + 18 * uS ? (
+    abs(mouse_x - uxs) <= 8 ? (uhit = 1) : ( abs(mouse_x - uxe) <= 8 ? (uhit = 2); );
+  );
+  udrag = uhit;
+);
+
+(umb && udrag > 0 && loaded) ? (
+  uf = max(0, min(frames, u_x2f(mouse_x)));
+  udrag == 1 ? ( slider1 = max(0, min(slider2 - 0.01, uf / frames * 100)); slider_automate(slider1); );
+  udrag == 2 ? ( slider2 = min(100, max(slider1 + 0.01, uf / frames * 100)); slider_automate(slider2); );
+  udrag == 3 ? (
+    slider3 = max(0, min(100, (uf - ureg0) / max(1, ureglen) * 100)); slider_automate(slider3);
+  );
+);
+
+(upress && !uinwave) ? (
+  uid = u_hit(mouse_x, mouse_y);
+  uid >= 0 ? (
+    uk = CT + uid * CTS;
+    uk[1] == 1 ? (
+      u_menu_build(uk[9], slider(uk[0]));
+      gfx_x = mouse_x; gfx_y = mouse_y;
+      usel = gfx_showmenu(#umb);
+      usel > 0 ? u_set(uid, usel - 1);
+      uact = -1;
+    ) : (
+      unow = time_precise();
+      (uid == ulast && unow - ultime < 0.35) ? (
+        u_set(uid, uk[4]); uact = -1; ultime = 0;
+      ) : (
+        uact = uid; usy = mouse_y; usn = u_norm(uk, slider(uk[0])); ultime = unow;
+      );
+      ulast = uid;
+    );
+  );
+);
+
+// right-click: knob = type a value, menu = open menu
+(urpress && !uinwave) ? (
+  uid = u_hit(mouse_x, mouse_y);
+  uid >= 0 ? (
+    uk = CT + uid * CTS;
+    uk[1] == 1 ? (
+      u_menu_build(uk[9], slider(uk[0]));
+      gfx_x = mouse_x; gfx_y = mouse_y;
+      usel = gfx_showmenu(#umb);
+      usel > 0 ? u_set(uid, usel - 1);
+    ) : (
+      uedit = uid; strcpy(#uebuf, "");
+    );
+  );
+);
+
+(umb && uact >= 0) ? (
+  uk = CT + uact * CTS;
+  u_set(uact, u_denorm(uk, usn + (usy - mouse_y) / (ush ? 1500 : 200)));
+);
+
+mouse_wheel != 0 ? (
+  uid = u_hit(mouse_x, mouse_y);
+  uid >= 0 ? (
+    uk = CT + uid * CTS;
+    uk[1] == 0 ? (
+      (uk[15] == 0 && uk[5] >= 1 && uk[3] - uk[2] <= 128) ? (
+        u_set(uid, slider(uk[0]) + (mouse_wheel > 0 ? uk[5] : -uk[5]));
+      ) : (
+        u_set(uid, u_denorm(uk, u_norm(uk, slider(uk[0])) + (mouse_wheel > 0 ? 0.01 : -0.01)));
+      );
+    );
+  );
+  mouse_wheel = 0;
+);
+
+!umb ? ( uact = -1; udrag = 0; );
+upmb = umb; uprb = urb;

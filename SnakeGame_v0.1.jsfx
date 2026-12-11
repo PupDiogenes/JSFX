@@ -1,0 +1,209 @@
+desc:SnakeGame v0.1 - Snake for Novation Launchpad S
+//tags: MIDI game launchpad
+//author: Scott (PupDiogenes) + Claude
+//
+// SETUP: put on a track, input = Launchpad S (MIDI), record-arm + monitor on,
+// MIDI hardware output of the track = Launchpad S.
+// Top-row buttons 1-4 (^ v < >) steer. 5th top button (session) = restart.
+// Any pad starts a game from idle / skips the score scroll.
+// Keyboard (focused GUI): arrows steer, space restarts, click board to start.
+
+slider1:speed=5<2,15,1>Speed (steps/sec)
+slider2:edges=0<0,1,1{Walls kill,Wrap around}>Edges
+slider3:grow=1<1,3,1>Growth per apple
+
+in_pin:none
+out_pin:none
+options:no_meter
+
+@init
+BX=1000; BY=1100; OCC=1200; WANT=1300; SENT=1400; WCC=1500; SCC=1600; SYX=1700;
+
+// Launchpad S colours (velocity: green bits 5-4, red bits 1-0, +12 copy bits)
+OFF=12; RED=15; GREEN=60; AMBER=63; YELLOW=62; BODY=44; DIMAMB=29;
+
+need_reset=1; state=0; // 0 idle, 1 playing, 2 dying, 3 score scroll
+score=0; best=0; t=0; acc=0; st_t=0; ax=-1; ay=-1; len=0; key_req=0; do_score=0;
+
+function cell(x,y) ( y*8+x );
+
+function place_apple() local(i,n,k) (
+  n=0; i=0; loop(64, OCC[i]==0 ? n+=1; i+=1; );
+  n==0 ? ( ax=-1; ay=-1; ) : (
+    k=floor(rand(n)); i=0;
+    loop(64,
+      OCC[i]==0 ? ( k==0 ? ( ax=i%8; ay=floor(i/8); ); k-=1; );
+      i+=1;
+    );
+  );
+);
+
+function start_game() local(i) (
+  memset(OCC,0,64);
+  i=0; loop(3, BX[i]=1+i; BY[i]=4; OCC[cell(1+i,4)]=1; i+=1; );
+  tl=0; hd=2; len=3; pend=0; dir=3; qn=0;
+  score=0; place_apple(); acc=0; state=1;
+);
+
+function die() ( state=2; st_t=0; score>best ? (best=score); );
+
+// dir: 0 up, 1 down, 2 left, 3 right (matches CC 104..107)
+function queue_dir(d) local(last) (
+  last = (qn==0 ? dir : (qn==1 ? q0 : q1));
+  (d!=last) && (d!=(last~1)) && (qn<2) ? (
+    qn==0 ? (q0=d) : (q1=d);
+    qn+=1;
+  );
+);
+
+function step() local(nx,ny,eat,g,hit) (
+  qn>0 ? ( dir=q0; q0=q1; qn-=1; );
+  nx=BX[hd]+(dir==3)-(dir==2);
+  ny=BY[hd]+(dir==1)-(dir==0);
+  edges ? ( nx=(nx+8)%8; ny=(ny+8)%8; );
+  (nx<0 || nx>7 || ny<0 || ny>7) ? die() : (
+    eat = ((nx==ax) && (ny==ay));
+    eat ? ( pend+=grow; score+=1; );
+    g = pend>0;
+    // moving into the tail cell is fine when the tail is moving away
+    hit = OCC[cell(nx,ny)] && !( !g && nx==BX[tl] && ny==BY[tl] );
+    hit ? die() : (
+      g ? ( pend-=1; len+=1; ) : ( OCC[cell(BX[tl],BY[tl])]=0; tl=(tl+1)%64; );
+      hd=(hd+1)%64; BX[hd]=nx; BY[hd]=ny; OCC[cell(nx,ny)]=1;
+      eat ? place_apple();
+      (len>=64 || ax<0) ? die();
+    );
+  );
+);
+
+function send_score() local(i,n) (
+  sprintf(#s, "SCORE %d", score);
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9;
+  SYX[5]=AMBER; SYX[6]=5; // colour, speed
+  n=strlen(#s); i=0; loop(n, SYX[7+i]=str_getchar(#s,i); i+=1; );
+  SYX[7+n]=0xF7;
+  midisend_buf(0,SYX,8+n);
+);
+
+function stop_scroll() (
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9; SYX[5]=0; SYX[6]=0xF7;
+  midisend_buf(0,SYX,7);
+);
+
+// b: 0-3 arrows, 4 session, 9 any pad
+function press(b) (
+  state==3 ? ( stop_scroll(); state=0; ) : (
+    state==0 ? start_game() : (
+      state==1 ? ( b<4 ? queue_dir(b) : (b==4 ? start_game()); );
+    );
+  );
+);
+
+@block
+dt = samplesblock/srate; t+=dt;
+
+need_reset ? (
+  midisend(0,0xB0,0,0); // reset
+  midisend(0,0xB0,0,1); // X-Y layout
+  memset(SENT,OFF,64); memset(SCC,OFF,8);
+  need_reset=0;
+);
+
+// --- input (swallowed, never passed through) ---
+while (midirecv(ofs,m1,m2,m3)) (
+  s=m1&0xF0;
+  s==0xB0 && m2>=104 && m2<=111 && m3>0 ? press(m2-104);
+  s==0xB0 && m2==0 && m3==3 && state==3 ? (state=0); // text finished
+  s==0x90 && m3>0 ? press(9);
+);
+key_req ? ( press(key_req-1); key_req=0; );
+
+// --- game clock ---
+state==1 ? (
+  acc+=samplesblock; per=srate/speed;
+  acc>=per ? ( acc-=per; acc>per ? (acc=0); step(); );
+);
+state==2 ? ( st_t+=dt; st_t>1.5 ? ( state=3; st_t=0; do_score=1; ); );
+state==3 ? ( st_t+=dt; st_t>20 ? (state=0); );
+
+// --- render ---
+memset(WANT,OFF,64);
+(state==1 || state==2) ? (
+  ph = (state==2 ? floor(st_t*6)%2 : 0);
+  ax>=0 ? (WANT[cell(ax,ay)]=RED);
+  i=0; loop(len,
+    k=(tl+i)%64;
+    WANT[cell(BX[k],BY[k])] = (state==2 ? (ph ? OFF : AMBER) : (k==hd ? YELLOW : BODY));
+    i+=1;
+  );
+);
+state==0 ? (
+  WANT[cell(1,4)]=BODY; WANT[cell(2,4)]=BODY; WANT[cell(3,4)]=YELLOW;
+  WANT[cell(6,4)] = (floor(t*2)%2 ? RED : OFF);
+);
+
+memset(WCC,OFF,8);
+state==1 ? ( i=0; loop(4, WCC[i]=DIMAMB; i+=1; ); WCC[4]=DIMAMB; );
+state==0 ? ( WCC[4] = (floor(t*2)%2 ? GREEN : OFF); );
+
+i=0; loop(64,
+  WANT[i]!=SENT[i] ? ( midisend(0,0x90,floor(i/8)*16+(i%8),WANT[i]); SENT[i]=WANT[i]; );
+  i+=1;
+);
+i=0; loop(8,
+  WCC[i]!=SCC[i] ? ( midisend(0,0xB0,104+i,WCC[i]); SCC[i]=WCC[i]; );
+  i+=1;
+);
+do_score ? ( send_score(); do_score=0; );
+
+@gfx 440 500
+function setv(v) local(r,g) (
+  r=v&3; g=(v>>4)&3;
+  (r||g) ? gfx_set(0.25+0.75*r/3, 0.25+0.75*g/3, 0.18) : gfx_set(0.80,0.80,0.78);
+);
+
+gfx_set(0.10,0.10,0.11); gfx_rect(0,0,gfx_w,gfx_h);
+u = min(gfx_w/10, (gfx_h-70)/10);
+ox = (gfx_w-9.6*u)/2; oy = 8;
+gfx_set(0.22,0.22,0.23); gfx_rect(ox, oy, 9.6*u, 9.6*u);
+
+// top round buttons
+i=0; loop(8,
+  setv(WCC[i]); gfx_circle(ox+0.75*u+i*u, oy+0.75*u, 0.36*u, 1, 1);
+  i+=1;
+);
+gfx_set(0.1,0.1,0.1); gfx_setfont(1,"Arial",u*0.35);
+i=0; loop(4,
+  gfx_x=ox+0.66*u+i*u; gfx_y=oy+0.58*u;
+  gfx_drawstr(i==0?"^":i==1?"v":i==2?"<":">");
+  i+=1;
+);
+
+// grid + right column
+r=0; loop(8,
+  c=0; loop(8,
+    setv(WANT[r*8+c]);
+    gfx_rect(ox+0.35*u+c*u, oy+1.45*u+r*u, 0.82*u, 0.82*u);
+    c+=1;
+  );
+  gfx_set(0.80,0.80,0.78); gfx_circle(ox+8.75*u, oy+1.86*u+r*u, 0.36*u, 1, 1);
+  r+=1;
+);
+
+gfx_set(0.95,0.45,0.15); gfx_setfont(1,"Arial",16);
+gfx_x=ox; gfx_y=oy+9.6*u+10;
+gfx_drawstr(sprintf(#t,"SCORE %d    BEST %d", score, best));
+gfx_set(0.7,0.7,0.7); gfx_x=ox; gfx_y+=22;
+gfx_drawstr(state==0 ? "Press any pad / click to start" :
+            state==1 ? "Arrows steer  -  session restarts" :
+            state==2 ? "Ouch." : "Game over");
+
+// keyboard + mouse
+ch=gfx_getchar();
+ch==30064 ? key_req=1;
+ch==1685026670 ? key_req=2;
+ch==1818584692 ? key_req=3;
+ch==1919379572 ? key_req=4;
+ch==32 ? key_req=5;
+(mouse_cap&1) && !lastcap ? key_req=10;
+lastcap=mouse_cap&1;

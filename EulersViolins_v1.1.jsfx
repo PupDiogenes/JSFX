@@ -1,4 +1,4 @@
-desc:EulersViolins (bowed-string physical model)
+desc:EulersViolins v1.1 (bowed-string physical model)
 //author: PupDiogenes & Claude
 //tags: instrument synthesis physical-modelling strings violin viola cello bass
 //
@@ -10,6 +10,8 @@ desc:EulersViolins (bowed-string physical model)
 // bridge hill). The Instrument slider morphs continuously from double bass
 // to violin; in-between settings are scaled fictional instruments in the
 // spirit of Hutchins' violin octet. Out-of-range notes are allowed.
+// Keytrack lets each note pick its own instrument from its pitch (low notes
+// toward bass, high notes toward violin); the body glides between them.
 
 slider1:3<0,3,0.01>Instrument (0 Bass, 1 Cello, 2 Viola, 3 Violin)
 slider2:0<0,1,1{Legato solo (slurs),Double stops (poly)}>Play Mode
@@ -31,6 +33,8 @@ slider17:0.6<0,1,0.01>Stereo Width
 slider18:2<0,12,1>Pitch Bend Range (semitones)
 slider19:440<415,466,0.1>Tune A4 (Hz)
 slider20:0<-24,12,0.1>Master (dB)
+slider21:0<0,1,0.01>Keytrack (0 = Instrument slider only, 1 = full section)
+slider22:0<-24,24,1>Keytrack Shift (semitones, + = smaller instruments)
 
 in_pin:none
 out_pin:left
@@ -125,16 +129,42 @@ function body_update() local(m, f, q, g, r, w, p, e, fh, gl, gr, mid, sd, qsc, b
   dg = 0.25*(1.4 - body);
 );
 
-function inst_update() local(j, i, t, S) (
-  i = floor(morph); i > 2 ? i = 2; t = morph - i;
+// keytrack: the instrument whose middle register a note sits in
+// (centres: bass 41, cello 52, viola 63, violin 73), extrapolated past the ends
+function natm(n) (
+  n < 52 ? (n - 41)/11 : n < 63 ? 1 + (n - 52)/11 : 2 + (n - 63)/10
+);
+function kt_target(n) local(m) (
+  m = slider1 + ktr*(natm(n + kts) - slider1);
+  m < 0 ? 0 : (m > 3 ? 3 : m)
+);
+
+// string tunings follow the target instrument at once (so the new note picks
+// its string on the new instrument); strings that are sounding keep their pitch,
+// idle ones slide to the new open pitch
+function tune_strings() local(j, i, t, S, o) (
+  i = floor(mtun); i > 2 ? i = 2; t = mtun - i;
   j = 0;
   loop(4,
     S = ST + j*STRIDE;
+    o = S[0];
     S[0] = TB_OPEN[i*4 + j] + (TB_OPEN[i*4 + 4 + j] - TB_OPEN[i*4 + j])*t;
-    S[4] < 0.5 ? S[2] = S[0];
+    (S[32] < 0.5 && S[34] < 0.5 && S[4] < 0.5) ? (
+      S[2] = S[0];
+      abs(S[0] - o) > 0.001 ? S[3] = coef(0.05);
+    );
     S[1] <= 0 ? S[1] = S[0];
     j += 1;
   );
+);
+
+function kt_note(n) (
+  lastn = n;
+  mt = kt_target(n);
+  abs(mt - mtun) > 0.0001 ? ( mtun = mt; tune_strings(); );
+);
+
+function inst_update() (
   bs = al(TB_BODY); hs = al(TB_HILL); vrate = ai(TB_VR); vdep = ai(TB_VD);
   tstop = al(TB_TS); topen = al(TB_TO); atks = ai(TB_ATK); dirc = coef(ai(TB_DIR)); gtr = ai(TB_GT);
   fref = tune*exp(K12*(S1[0] - 69));
@@ -255,6 +285,7 @@ function poly_on(nn, v) local(c, i, b, S, ba) (
 
 function note_on(nn, v) local(c, O) (
   idle = 0;
+  kt_note(nn);
   pmode < 0.5 ? (
     stack_push(nn, v);
     c = choose_str(nn);
@@ -273,6 +304,7 @@ function note_off(nn) local(c, O, n2, v2) (
       O = ST + curS*STRIDE;
       hn > 0 ? (
         n2 = HSN[hn - 1]; v2 = HSV[hn - 1];
+        kt_note(n2);
         c = choose_str(n2);
         c == curS ? slur_same(O, n2, v2) : cross(O, c, n2, v2);
         curS = c; curN = n2;
@@ -381,6 +413,7 @@ loop(4, S = ST + j*STRIDE; S[24] = -1; S[12] = S[13] = 1; S[29] = 1; S[20] = S[3
 accd = exp(-1/(0.06*srate));
 nzc = 1 - exp(-TWOPI*2500/srate);
 vac = coef(0.05); bdc = coef(0.005);
+lastn = 60; mtun = -1; morph = -1;
 bowdir = 1; curS = -1; curN = -1; pmode = -1; dsrc = -1; hn = 0; agec = 1;
 ccv = 100/127; ccl = 0.03 + 0.97*ccv; ccok = 0; atv = 0;
 idle = 1; wp = 0; pkb = 0; vph = 0; vamp = 0; vampt = 0; bendv = 0; bendt = 0;
@@ -395,7 +428,10 @@ vdepth = slider8; vspeed = slider9; vdelay = slider10; port = slider11;
 rosin = 1.2*slider12; sym = slider13; kap = 0.012*sym; ring = slider14; bright = slider15;
 body = slider16; width = slider17; bendr = slider18; tune = slider19; master = slider20;
 pk = srate/tune*exp(69*K12);
-morph = slider1;
+ktr = slider21; kts = slider22;
+mt = kt_target(lastn);
+abs(mt - mtun) > 0.0001 ? ( mtun = mt; tune_strings(); );
+(morph < 0 || idle) ? morph = mt;
 inst_update();
 
 @block
@@ -403,7 +439,12 @@ qn = 0; qi = 0; sc = 0;
 while (midirecv(ofs, m1, m2, m3)) (
   qn < 1024 ? ( QO[qn] = ofs; QA[qn] = m1; QB[qn] = m2; QC[qn] = m3; qn += 1; );
 );
-slider1 != morph ? ( morph = slider1; inst_update(); );
+// body and player follow the target instrument with a short glide
+abs(mt - morph) > 0.0005 ? (
+  idle ? morph = mt : morph += (mt - morph)*(1 - exp(-samplesblock/(0.06*srate)));
+  abs(mt - morph) <= 0.0005 ? morph = mt;
+  inst_update();
+);
 ccl += (0.03 + 0.97*ccv - ccl)*(1 - exp(-samplesblock/(0.02*srate)));
 nbow = 0; nfing = 0;
 block_str(S0); block_str(S1); block_str(S2); block_str(S3);

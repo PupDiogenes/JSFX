@@ -1,0 +1,901 @@
+desc:Launchpad Control Centre v0.1 (Pup Diogenes Presents)
+//tags: MIDI controller launchpad
+//author: Scott (PupDiogenes) + Claude
+//
+// ROUTING
+//  - Track input: Launchpad S (MIDI), record-arm + monitoring on.
+//  - Track MIDI hardware output: Launchpad S (LED data leaves on the "LED bus").
+//  - Sends to instrument tracks carry the "Music bus".
+//  - MIDI sent INTO this track on the "Feedback bus" lights matching pads (two-way).
+//  If pads never light, set LED bus to 1 and keep music off channel 1 on the hardware out.
+//
+// GUI
+//  click / drag = paint a selection   shift-click = toggle pad   shift-drag = rectangle
+//  alt-click = play the pad without the hardware
+//  The inspector edits every selected control at once ("—" = mixed values).
+
+slider1:0<0,7,1{1,2,3,4,5,6,7,8}>Page
+slider2:led_bus=16<1,16,1>LED output bus (to Launchpad)
+slider3:mus_bus=1<1,16,1>Music output bus
+slider4:fb_bus=2<1,16,1>Feedback input bus
+slider5:sn_speed=6<2,15,1>Snake speed
+
+in_pin:none
+out_pin:none
+options:no_meter
+
+@init
+ext_noinit=1;
+ext_midi_bus=1;
+
+// ---------- layout of one control's config ----------
+NF=16;
+F_TYPE=0; F_CH=1; F_NUM=2; F_ON=3; F_OFF=4; F_MODE=5; F_LEN=6;
+F_COFF=7; F_CON=8; F_FOFF=9; F_FON=10; F_GRP=11; F_FX=12; F_HUM=13;
+// types: 0 none, 1 note, 2 CC, 3 program, 4 go to page, 5 snake
+// controls per page: 0-63 grid (row 0 = top), 64-71 right column, 72-79 top row
+
+// ---------- memory ----------
+CFG=100000;  // 8 pages * 80 * NF
+PM=111000;   // page meta, 64 per page: 0-15 name, 16 scroll flag, 20-35 entry msgs (4 x type,ch,num,val)
+ST=112000; OFFT=113000; OSM=114000;
+HELD=117000; ACTP=117100; SEL=117200; SELB=117300; WANT=117400; SENT=117500;
+CLIP=117600; PMCLIP=119000; EFX=119100; SC=119200; SN=119400;
+SBX=119500; SBY=119600; SOCC=119700; SYX=119800; TMP=119900;
+
+// ---------- helpers ----------
+function vel(c) ( ((c>>2)&3)*16 + (c&3) + 12 );   // palette 0-15 (g*4+r) -> Launchpad velocity
+function snd(bus,a,b,c) ( midi_bus=bus; midisend(0,a,b,c); );
+
+function default_ctl(p,i) local(c) (
+  c=CFG+(p*80+i)*NF;
+  memset(c,0,NF);
+  c[F_CH]=1; c[F_ON]=100; c[F_CON]=15; c[F_LEN]=3;
+);
+
+function name_len(p) local(n) (
+  n=0; while(n<16 && PM[p*64+n]) ( n+=1; );
+  n
+);
+function name_str(p) local(n,k) (
+  #pn=""; n=name_len(p); k=0;
+  loop(n, sprintf(#c1,"%c",PM[p*64+k]); strcat(#pn,#c1); k+=1; );
+  #pn
+);
+
+function ixy(i) (
+  i<64 ? ( gx=i%8; gy=floor(i/8); ) : ( i<72 ? ( gx=8; gy=i-64; ) : ( gx=i-72; gy=-1; ) );
+);
+function xyi(x,y) (
+  y==-1 ? ( (x>=0 && x<8) ? 72+x : -1 ) :
+  ( (y<0 || y>7 || x<0 || x>8) ? -1 : ( x==8 ? 64+y : y*8+x ) )
+);
+
+// ---------- scales ----------
+function scl(s,n,a,b,c,d,e,f,g) (
+  SN[s]=n; SC[s*12]=a; SC[s*12+1]=b; SC[s*12+2]=c; SC[s*12+3]=d;
+  SC[s*12+4]=e; SC[s*12+5]=f; SC[s*12+6]=g;
+);
+k=0; loop(12, SC[k]=k; k+=1; ); SN[0]=12;
+scl(1,7,0,2,4,5,7,9,11);   // major
+scl(2,7,0,2,3,5,7,8,10);   // minor
+scl(3,7,0,2,3,5,7,9,10);   // dorian
+scl(4,7,0,2,4,5,7,9,10);   // mixolydian
+scl(5,7,0,2,3,5,7,8,11);   // harmonic minor
+scl(6,5,0,2,4,7,9,0,0);    // major pentatonic
+scl(7,5,0,3,5,7,10,0,0);   // minor pentatonic
+scl(8,6,0,3,5,6,7,10,0);   // blues
+
+function note_deg(n) local(rel,oct,pc,k,r) (
+  rel=n-sc_key; oct=floor(rel/12); pc=rel-oct*12; r=0; k=0;
+  loop(SN[sc_type], SC[sc_type*12+k]<=pc ? (r=k); k+=1; );
+  oct*SN[sc_type]+r
+);
+function deg_note(d) local(nn,oct,r) (
+  nn=SN[sc_type]; oct=floor(d/nn); r=d-oct*nn;
+  sc_key+oct*12+SC[sc_type*12+r]
+);
+
+// ---------- scrolling text ----------
+function scroll_mem(ptr,n,col,spd) local(k) (
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9; SYX[5]=col; SYX[6]=spd;
+  k=0; loop(n, SYX[7+k]=ptr[k]; k+=1; );
+  SYX[7+n]=0xF7;
+  midi_bus=lb; midisend_buf(0,SYX,8+n);
+  scrolling=1; scroll_end=t_sec+2+n*0.6;
+);
+function stop_scroll() (
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9; SYX[5]=0; SYX[6]=0xF7;
+  midi_bus=lb; midisend_buf(0,SYX,7);
+  scrolling=0; memset(SENT,-1,80);
+);
+function scroll_done() (
+  scrolling=0; memset(SENT,-1,80);
+  (snake_on && sn_state==3) ? (sn_state=0);
+);
+
+// ---------- controls ----------
+function len_samples(li) local(bpm) (
+  bpm = (tempo>0 ? tempo : 120);
+  srate*60/bpm*(2^(li-3))
+);
+
+function ctl_off(p,i) local(c,k,m) (
+  k=p*80+i; m=OSM+k*4; c=CFG+k*NF;
+  m[0]==0 ? ( m[0]=c[F_TYPE]; m[1]=c[F_CH]; m[2]=c[F_NUM]; m[3]=c[F_OFF]; );
+  m[0]==1 ? snd(mb,0x80|m[1],m[2],0);
+  m[0]==2 ? snd(mb,0xB0|m[1],m[2],m[3]);
+  m[0]=0; ST[k]=0; OFFT[k]=0;
+);
+
+function ctl_on(p,i) local(c,k,m,v,j,g,cj) (
+  k=p*80+i; c=CFG+k*NF; m=OSM+k*4;
+  (c[F_MODE]==1 && c[F_GRP]>0) ? (
+    g=c[F_GRP]; j=0;
+    loop(80,
+      cj=CFG+(p*80+j)*NF;
+      (j!=i && cj[F_GRP]==g && ST[p*80+j]) ? ctl_off(p,j);
+      j+=1;
+    );
+  );
+  m[0]=c[F_TYPE]; m[1]=c[F_CH]; m[2]=c[F_NUM]; m[3]=c[F_OFF];
+  c[F_TYPE]==1 ? (
+    v=c[F_ON];
+    c[F_HUM]>0 ? ( v+=floor(rand(2*c[F_HUM]+1))-c[F_HUM]; );
+    snd(mb,0x90|c[F_CH],c[F_NUM],min(127,max(1,v)));
+  );
+  c[F_TYPE]==2 ? snd(mb,0xB0|c[F_CH],c[F_NUM],c[F_ON]);
+  ST[k]=1;
+);
+
+function fx_start(tp,x,y,col) local(e) (
+  e=EFX+efx_n*6; efx_n=(efx_n+1)%8;
+  e[0]=tp; e[1]=x; e[2]=y; e[3]=t_sec; e[4]=col;
+);
+
+function lp_press(i,down) local(p,c,t,k) (
+  p=cur; k=p*80+i; c=CFG+k*NF; t=c[F_TYPE];
+  down ? (
+    HELD[i]=1;
+    (c[F_FX]>0 && i<64) ? fx_start(c[F_FX], i%8, floor(i/8), c[F_CON]);
+    (t==1 || t==2) ? (
+      c[F_MODE]==1 ? (
+        ST[k] ? ctl_off(p,i) : ctl_on(p,i);
+      ) : (
+        c[F_MODE]==2 ? (
+          ST[k] ? ctl_off(p,i);
+          ctl_on(p,i); OFFT[k]=now+len_samples(c[F_LEN]);
+        ) : (
+          ctl_on(p,i); ACTP[i]=p;
+        );
+      );
+    );
+    t==3 ? snd(mb,0xC0|c[F_CH],c[F_NUM],0);
+    t==4 ? ( req_page = (c[F_NUM]<8 ? c[F_NUM] : (c[F_NUM]==8 ? (cur+1)%8 : (cur+7)%8)); );
+    t==5 ? ( req_snake=1; );
+  ) : (
+    HELD[i]=0;
+    ACTP[i]>=0 ? ( ctl_off(ACTP[i],i); ACTP[i]=-1; );
+  );
+);
+
+function feedback(m1,m2,m3) local(st,ch,on,p,i,c,t) (
+  st=m1&0xF0; ch=m1&15;
+  (st==0x90 || st==0x80 || st==0xB0) ? (
+    on = (st==0x90 ? m3>0 : (st==0xB0 ? m3>=64 : 0));
+    p=0; loop(8,
+      i=0; loop(80,
+        c=CFG+(p*80+i)*NF; t=c[F_TYPE];
+        (((t==1 && st!=0xB0) || (t==2 && st==0xB0)) && c[F_CH]==ch && c[F_NUM]==m2) ? (
+          ST[p*80+i]=on; on ? (OSM[(p*80+i)*4]=0);
+        );
+        i+=1;
+      );
+      p+=1;
+    );
+  );
+);
+
+function page_entry(p) local(k,m,t) (
+  k=0; loop(4,
+    m=PM+p*64+20+k*4; t=m[0];
+    t==1 ? ( snd(mb,0x90|m[1],m[2],max(1,m[3])); snd(mb,0x80|m[1],m[2],0); );
+    t==2 ? snd(mb,0xB0|m[1],m[2],m[3]);
+    t==3 ? snd(mb,0xC0|m[1],m[2],0);
+    k+=1;
+  );
+);
+
+// ---------- snake ----------
+function sn_apple() local(i,n,k) (
+  n=0; i=0; loop(64, SOCC[i]==0 ? (n+=1); i+=1; );
+  n==0 ? ( sax=-1; say=-1; ) : (
+    k=floor(rand(n)); i=0;
+    loop(64,
+      SOCC[i]==0 ? ( k==0 ? ( sax=i%8; say=floor(i/8); ); k-=1; );
+      i+=1;
+    );
+  );
+);
+function sn_start() local(i) (
+  memset(SOCC,0,64);
+  i=0; loop(3, SBX[i]=1+i; SBY[i]=4; SOCC[32+1+i]=1; i+=1; );
+  stl=0; shd=2; slen=3; spend=0; sdir=3; sqn=0;
+  sn_score=0; sn_apple(); sn_acc=0; sn_state=1;
+);
+function sn_die() ( sn_state=2; sn_t=0; sn_score>sn_best ? (sn_best=sn_score); );
+function sn_queue(d) local(last) (
+  last = (sqn==0 ? sdir : (sqn==1 ? sq0 : sq1));
+  ((d!=last) && (d!=(last~1)) && (sqn<2)) ? (
+    sqn==0 ? (sq0=d) : (sq1=d);
+    sqn+=1;
+  );
+);
+function sn_step() local(nx,ny,eat,g,hit) (
+  sqn>0 ? ( sdir=sq0; sq0=sq1; sqn-=1; );
+  nx=SBX[shd]+(sdir==3)-(sdir==2);
+  ny=SBY[shd]+(sdir==1)-(sdir==0);
+  (nx<0 || nx>7 || ny<0 || ny>7) ? sn_die() : (
+    eat = ((nx==sax) && (ny==say));
+    eat ? ( spend+=1; sn_score+=1; );
+    g = (spend>0);
+    hit = (SOCC[ny*8+nx] && !( !g && nx==SBX[stl] && ny==SBY[stl] ));
+    hit ? sn_die() : (
+      g ? ( spend-=1; slen+=1; ) : ( SOCC[SBY[stl]*8+SBX[stl]]=0; stl=(stl+1)%64; );
+      shd=(shd+1)%64; SBX[shd]=nx; SBY[shd]=ny; SOCC[ny*8+nx]=1;
+      eat ? sn_apple();
+      (slen>=64 || sax<0) ? sn_die();
+    );
+  );
+);
+function sn_tick() local(per) (
+  sn_state==1 ? (
+    sn_acc+=samplesblock; per=srate/sn_speed;
+    sn_acc>=per ? ( sn_acc-=per; sn_acc>per ? (sn_acc=0); sn_step(); );
+  );
+  sn_state==2 ? (
+    sn_t+=samplesblock/srate;
+    sn_t>1.5 ? ( sn_state=3; pend_scroll_score=1; );
+  );
+);
+function enter_snake() ( snake_on=1; sn_state=0; memset(SENT,-1,80); );
+function exit_snake() ( scrolling ? stop_scroll(); snake_on=0; memset(SENT,-1,80); );
+function sn_press(i,down) (
+  down ? (
+    sn_state==3 ? ( stop_scroll(); sn_state=0; ) : (
+      i>=72 ? (
+        (i-72)==7 ? exit_snake() : (
+          (i-72)==4 ? sn_start() : (
+            (i-72)<4 ? ( sn_state==1 ? sn_queue(i-72) : (sn_state==0 ? sn_start()); );
+          );
+        );
+      ) : ( sn_state==0 ? sn_start(); );
+    );
+  );
+);
+function sn_render() local(i,k,ph) (
+  memset(WANT,12,80);
+  (sn_state==1 || sn_state==2) ? (
+    ph = (sn_state==2 ? floor(sn_t*6)%2 : 0);
+    sax>=0 ? (WANT[say*8+sax]=vel(3));
+    i=0; loop(slen,
+      k=(stl+i)%64;
+      WANT[SBY[k]*8+SBX[k]] = (sn_state==2 ? (ph ? 12 : vel(15)) : (k==shd ? vel(14) : vel(8)));
+      i+=1;
+    );
+  );
+  sn_state==0 ? (
+    WANT[33]=vel(8); WANT[34]=vel(8); WANT[35]=vel(14);
+    WANT[38]=(floor(t_sec*2)%2 ? vel(3) : 12);
+  );
+  i=0; loop(4, WANT[72+i]=vel(5); i+=1; );
+  WANT[76]=(sn_state==0 ? (floor(t_sec*2)%2 ? vel(12) : 12) : vel(5));
+  WANT[79]=vel(3);
+);
+
+// ---------- light effects ----------
+function spiral_idx(dx,dy) local(r,p) (
+  r=max(abs(dx),abs(dy));
+  r==0 ? 0 : (
+    (dx==r && dy>-r) ? (p=dy+r-1) : (
+      (dy==r && dx<r) ? (p=3*r-1-dx) : (
+        (dx==-r && dy<r) ? (p=5*r-1-dy) : (p=7*r-1+dx)
+      )
+    );
+    (2*r-1)*(2*r-1)+p
+  );
+);
+
+function fx_render() local(k,e,el,i,x,y,d,rad,n,idx,dm,cv,dv) (
+  k=0; loop(8,
+    e=EFX+k*6;
+    e[0]>0 ? (
+      el=t_sec-e[3];
+      cv=vel(e[4]);
+      dm=max((e[4]>>2)-1,0)*4 + max((e[4]&3)-1,0); dv=vel(dm);
+      e[0]==1 ? (       // Drop
+        rad=floor(el*14);
+        rad>8 ? (e[0]=0) : (
+          i=0; loop(64,
+            d=max(abs(i%8-e[1]),abs(floor(i/8)-e[2]));
+            d==rad ? (WANT[i]=cv) : ( d==rad-1 ? (WANT[i]=dv) );
+            i+=1;
+          );
+        );
+      );
+      e[0]==2 ? (       // Crosshair
+        d=7-floor(el*28);
+        d < -1 ? (e[0]=0) : (
+          d<=0 ? (WANT[e[2]*8+e[1]]=cv) : (
+            x=e[1]-d; x>=0 ? (WANT[e[2]*8+x]=cv);
+            x=e[1]+d; x<8 ? (WANT[e[2]*8+x]=cv);
+            y=e[2]-d; y>=0 ? (WANT[y*8+e[1]]=cv);
+            y=e[2]+d; y<8 ? (WANT[y*8+e[1]]=cv);
+          );
+        );
+      );
+      e[0]==3 ? (       // Spiral
+        n=el*200;
+        n>230 ? (e[0]=0) : (
+          i=0; loop(64,
+            idx=spiral_idx(i%8-e[1],floor(i/8)-e[2]);
+            (idx<=n && idx>n-6) ? (WANT[i]=(idx>n-2 ? cv : dv));
+            i+=1;
+          );
+        );
+      );
+    );
+    k+=1;
+  );
+);
+
+function render() local(i,c,t,lit,col,fl,ph) (
+  snake_on ? sn_render() : (
+    ph=floor(t_sec/0.28)%2;
+    i=0; loop(80,
+      c=CFG+(cur*80+i)*NF; t=c[F_TYPE];
+      lit = (ST[cur*80+i] || HELD[i] || (t==4 && c[F_NUM]==cur));
+      col = (lit ? c[F_CON] : c[F_COFF]);
+      fl = (lit ? c[F_FON] : c[F_FOFF]);
+      (fl && ph) ? (col=0);
+      WANT[i]=vel(col);
+      i+=1;
+    );
+    fx_render();
+  );
+);
+
+function handle_press(i,down) ( snake_on ? sn_press(i,down) : lp_press(i,down); );
+
+function go_page(p) (
+  snake_on ? exit_snake();
+  cur=p; req_page=p;
+  page_entry(p);
+  slider1=p; sliderchange(slider1);
+  (PM[p*64+16] && name_len(p)>0) ? (pend_scroll_page=p+1);
+);
+
+// ---------- defaults (overwritten by saved state) ----------
+p=0; loop(8,
+  m=PM+p*64; memset(m,0,64);
+  m[0]='P'; m[1]='a'; m[2]='g'; m[3]='e'; m[4]=' '; m[5]='1'+p;
+  i=0; loop(80,
+    default_ctl(p,i);
+    i>=72 ? ( c=CFG+(p*80+i)*NF; c[F_TYPE]=4; c[F_NUM]=i-72; c[F_COFF]=4; c[F_CON]=12; );
+    i+=1;
+  );
+  p+=1;
+);
+// page 1: grid in 4ths from C1 (36) on channel 2, Cs marked
+i=0; loop(64,
+  c=CFG+i*NF; n=36+(i%8)+(7-floor(i/8))*5;
+  c[F_TYPE]=1; c[F_NUM]=n; c[F_COFF]=(n%12==0 ? 4 : 0); c[F_CON]=15;
+  i+=1;
+);
+
+fill_t=0; fill_root=36; fill_ac=1; fill_up=5; fill_org=0;
+sc_type=0; sc_key=0; prop_dir=0; prop_step=5;
+
+cur=0; req_page=0; need_reset=1; t_sec=0; now=0;
+memset(ACTP,-1,80); memset(SENT,-1,80);
+scrolling=0; snake_on=0; sn_state=0; sn_best=0; efx_n=0;
+gplay=-1; LW=90;
+
+@slider
+req_page=slider1;
+
+@serialize
+sver=1; file_var(0,sver);
+file_mem(0,CFG,8*80*NF);
+file_mem(0,PM,8*64);
+file_var(0,fill_t); file_var(0,fill_root); file_var(0,fill_ac); file_var(0,fill_up);
+file_var(0,fill_org); file_var(0,sc_type); file_var(0,sc_key);
+file_var(0,prop_dir); file_var(0,prop_step); file_var(0,sn_best);
+memset(SENT,-1,80);
+
+@block
+lb=led_bus-1; mb=mus_bus-1; fbb=fb_bus-1;
+t_sec+=samplesblock/srate; now+=samplesblock;
+
+need_reset ? (
+  snd(lb,0xB0,0,0);   // reset
+  snd(lb,0xB0,0,1);   // X-Y layout
+  memset(SENT,-1,80);
+  need_reset=0;
+);
+
+// ---- input ----
+while (midirecv(ofs,m1,m2,m3)) (
+  inbus=midi_bus;
+  inbus==fbb ? feedback(m1,m2,m3) : (
+    (m1&15)==0 ? (
+      st=m1&0xF0;
+      (st==0xB0 && m2==0 && m3==3) ? scroll_done() : (
+        (st==0xB0 && m2>=104 && m2<=111) ? handle_press(72+m2-104, m3>0) : (
+          (st==0x90 || st==0x80) ? (
+            r=m2>>4; cc=m2&15;
+            (r<8 && cc<=8) ? handle_press((cc==8 ? 64+r : r*8+cc), (st==0x90 && m3>0));
+          );
+        );
+      );
+    );
+  );
+);
+
+// ---- requests from the GUI ----
+req_press ? ( handle_press(req_press-1,1); req_press=0; );
+req_release ? ( handle_press(req_release-1,0); req_release=0; );
+req_key ? ( snake_on ? sn_press(72+req_key-1,1); req_key=0; );
+req_snake ? ( enter_snake(); req_snake=0; );
+req_exit ? ( snake_on ? exit_snake(); req_exit=0; );
+req_page!=cur ? go_page(req_page);
+
+// ---- one-shot timers ----
+k=0; loop(640, (OFFT[k]>0 && now>=OFFT[k]) ? ctl_off(floor(k/80), k%80); k+=1; );
+
+// ---- snake clock ----
+snake_on ? sn_tick();
+
+// ---- LEDs ----
+render();
+!scrolling ? (
+  i=0; loop(80,
+    WANT[i]!=SENT[i] ? (
+      i<64 ? snd(lb,0x90,(i>>3)*16+(i&7),WANT[i]) : (
+        i<72 ? snd(lb,0x90,(i-64)*16+8,WANT[i]) : snd(lb,0xB0,104+i-72,WANT[i])
+      );
+      SENT[i]=WANT[i];
+    );
+    i+=1;
+  );
+) : (
+  t_sec>scroll_end ? scroll_done();
+);
+
+pend_scroll_page ? (
+  p=pend_scroll_page-1; n=name_len(p);
+  n>0 ? scroll_mem(PM+p*64,n,vel(15),7);
+  pend_scroll_page=0;
+);
+pend_scroll_score ? (
+  sprintf(#ss,"SCORE %d",sn_score); n=strlen(#ss);
+  k=0; loop(n, TMP[k]=str_getchar(#ss,k); k+=1; );
+  scroll_mem(TMP,n,vel(12),5);
+  pend_scroll_score=0;
+);
+
+@gfx 1000 690
+
+// ================= widget kit =================
+function inrect(x,y,w,h) ( mx>=x && mx<x+w && my>=y && my<y+h );
+
+function setcol(c) local(r,g) (
+  r=c&3; g=(c>>2)&3;
+  c==0 ? gfx_set(.84,.84,.82) : gfx_set(.25+.75*r/3, .2+.65*g/3, .16);
+);
+
+function box(x,y,w,h,hot) (
+  gfx_set(.15,.15,.16); gfx_rect(x,y,w,h);
+  hot ? gfx_set(.95,.55,.18) : gfx_set(.38,.38,.4);
+  gfx_rect(x,y,w,h,0);
+);
+
+function lbl(x,y,s) ( gfx_setfont(1); gfx_set(.7,.7,.68); gfx_x=x; gfx_y=y+3; gfx_drawstr(s); );
+
+function hdr(x,y,s) ( gfx_setfont(3); gfx_set(.95,.55,.18); gfx_x=x; gfx_y=y; gfx_drawstr(s); );
+
+function item(items,n) local(i,len,k,s) (
+  len=strlen(items); i=0; k=0; s=0;
+  while (i<len && k<n) ( str_getchar(items,i)=='|' ? ( k+=1; s=i+1; ); i+=1; );
+  i=s; while (i<len && str_getchar(items,i)!='|') ( i+=1; );
+  strcpy_substr(#it,items,s,i-s);
+  #it
+);
+
+function notename(n) local(pc,o,w) (
+  pc=n%12; o=floor(n/12)-2;
+  w=(str_getchar("C C#D D#E F F#G G#A A#B ",pc*2+1)==' ' ? 1 : 2);
+  strcpy_substr(#pcs,"C C#D D#E F F#G G#A A#B ",pc*2,w);
+  sprintf(#nn,"%s%d",#pcs,o)
+);
+
+function fmtv(v,kind) (
+  kind==1 ? notename(v) : (
+  kind==2 ? sprintf(#fv,"%d",v+1) : (
+  kind==3 ? ( v<8 ? sprintf(#fv,"Page %d",v+1) : (v==8 ? strcpy(#fv,"Next") : strcpy(#fv,"Prev")) ) : (
+  kind==4 ? ( v>0 ? sprintf(#fv,"+%d",v) : sprintf(#fv,"%d",v) ) : (
+  kind==5 ? sprintf(#fv,"± %d",v) :
+  sprintf(#fv,"%d",v) ))))
+);
+
+function numf(id,x,y,w,label,v,mixed,lo,hi,kind) local(bx,bw,hot,res,d) (
+  res=-9999;
+  LW>0 ? lbl(x,y,label);
+  bx=x+LW; bw=w-LW; hot=inrect(bx,y,bw,20);
+  box(bx,y,bw,20,(hot || drag_id==id));
+  gfx_setfont(1); gfx_set(.96,.92,.84); gfx_x=bx+6; gfx_y=y+3;
+  mixed ? gfx_drawstr("—") : gfx_drawstr(fmtv(v,kind));
+  (mclick && hot) ? ( drag_id=id; drag_y0=my; drag_v0=v; mclick=0; );
+  (drag_id==id && mdown) ? (
+    d=floor((drag_y0-my)/5);
+    d!=0 ? (
+      res=min(hi,max(lo,drag_v0+d));
+      (res==v && !mixed) ? (res=-9999);
+    );
+  );
+  (hot && wheel!=0) ? ( res=min(hi,max(lo,v+(wheel>0 ? 1 : -1))); wheel=0; );
+  res
+);
+
+function menuf(id,x,y,w,label,v,mixed,items) local(bx,bw,hot,res,r) (
+  res=-9999;
+  LW>0 ? lbl(x,y,label);
+  bx=x+LW; bw=w-LW; hot=inrect(bx,y,bw,20);
+  box(bx,y,bw,20,hot);
+  gfx_setfont(1); gfx_set(.96,.92,.84); gfx_x=bx+6; gfx_y=y+3;
+  mixed ? gfx_drawstr("—") : gfx_drawstr(item(items,v));
+  gfx_set(.95,.55,.18); gfx_x=bx+bw-14; gfx_drawstr("▾");
+  (mclick && hot) ? (
+    mclick=0; gfx_x=bx; gfx_y=y+20;
+    r=gfx_showmenu(items);
+    r>0 ? (res=r-1);
+  );
+  res
+);
+
+function button(x,y,w,txt) local(hot,tw,th,res) (
+  res=0; hot=inrect(x,y,w,20);
+  hot ? gfx_set(.3,.29,.28) : gfx_set(.22,.22,.23); gfx_rect(x,y,w,20);
+  gfx_set(.95,.55,.18); gfx_rect(x,y,w,20,0);
+  gfx_setfont(1); gfx_set(.96,.92,.84);
+  gfx_measurestr(txt,tw,th); gfx_x=x+(w-tw)/2; gfx_y=y+3; gfx_drawstr(txt);
+  (hot && mclick) ? ( mclick=0; res=1; );
+  res
+);
+
+function check(x,y,label,v,mixed) local(hot,res) (
+  res=-9999; hot=inrect(x,y,150,16);
+  gfx_set(.15,.15,.16); gfx_rect(x,y,14,14); gfx_set(.45,.45,.47); gfx_rect(x,y,14,14,0);
+  mixed ? ( gfx_set(.95,.55,.18); gfx_rect(x+3,y+6,8,2); ) : (
+    v ? ( gfx_set(.95,.55,.18); gfx_rect(x+3,y+3,8,8); );
+  );
+  gfx_setfont(1); gfx_set(.75,.75,.72); gfx_x=x+20; gfx_y=y; gfx_drawstr(label);
+  (mclick && hot) ? ( res=(mixed ? 1 : !v); mclick=0; );
+  res
+);
+
+function swatch(x,y,v,mixed) local(r,g,c,res,cx,cy) (
+  res=-9999; g=0;
+  loop(4,
+    r=0; loop(4,
+      c=g*4+r; cx=x+r*20; cy=y+(3-g)*20;
+      setcol(c); gfx_rect(cx,cy,18,18);
+      (!mixed && c==v) ? ( gfx_set(1,1,1); gfx_rect(cx-2,cy-2,22,22,0); gfx_rect(cx-1,cy-1,20,20,0); );
+      (mclick && inrect(cx,cy,18,18)) ? ( res=c; mclick=0; );
+      r+=1;
+    );
+    g+=1;
+  );
+  res
+);
+
+// ---- selection-aware field access ----
+function finfo(f) local(i,v) (
+  nsel=0; fmixed=0; fv=0; i=0;
+  loop(80,
+    SEL[i] ? (
+      v=CFG[(cur*80+i)*NF+f];
+      nsel==0 ? (fv=v) : ( v!=fv ? (fmixed=1) );
+      nsel+=1;
+    );
+    i+=1;
+  );
+  nsel==0 ? (fmixed=1);
+);
+function setsel(f,v) local(i) (
+  i=0; loop(80, SEL[i] ? (CFG[(cur*80+i)*NF+f]=v); i+=1; );
+);
+function insp_num(id,x,y,w,label,f,lo,hi,kind) local(r) (
+  finfo(f); r=numf(id,x,y,w,label,fv,fmixed,lo,hi,kind);
+  r!=-9999 ? setsel(f,r);
+);
+function insp_menu(id,x,y,w,label,f,items) local(r) (
+  finfo(f); r=menuf(id,x,y,w,label,fv,fmixed,items);
+  r!=-9999 ? setsel(f,r);
+);
+
+// ---- launchpad picture ----
+BX0=30; BY0=110; U=48; PS=42;
+function ctl_rect(i) (
+  i<64 ? ( rx=BX0+(i%8)*U; ry=BY0+floor(i/8)*U; rround=0; ) : (
+    i<72 ? ( rx=BX0+8*U; ry=BY0+(i-64)*U; rround=1; ) : ( rx=BX0+(i-72)*U; ry=BY0-51; rround=1; )
+  );
+);
+function hit(x,y) local(i,res) (
+  res=-1; i=0;
+  loop(80, ctl_rect(i); (x>=rx-3 && x<rx+PS+3 && y>=ry-3 && y<ry+PS+3) ? (res=i); i+=1; );
+  res
+);
+
+function draw_ctl(i) local(v,c,cx,cy,t,cc,tw,th) (
+  ctl_rect(i); v=WANT[i]; v<0 ? (v=12);
+  c=((v>>4)&3)*4 + (v&3);
+  cx=rx+21; cy=ry+21;
+  setcol(c);
+  rround ? gfx_circle(cx,cy,17,1,1) : ( gfx_rect(rx,ry,PS,PS); gfx_set(0,0,0,.25); gfx_roundrect(rx,ry,PS-1,PS-1,4); gfx_a=1; );
+  SEL[i] ? (
+    gfx_set(.3,.85,1);
+    rround ? ( gfx_circle(cx,cy,19,0,1); gfx_circle(cx,cy,20,0,1); ) :
+             ( gfx_rect(rx-2,ry-2,PS+4,PS+4,0); gfx_rect(rx-3,ry-3,PS+6,PS+6,0); );
+  );
+  !snake_on ? (
+    cc=CFG+(cur*80+i)*NF; t=cc[F_TYPE];
+    t>0 ? (
+      gfx_setfont(2); gfx_set(.12,.12,.12);
+      t==1 ? strcpy(#l1,notename(cc[F_NUM])) : (
+      t==2 ? sprintf(#l1,"CC%d",cc[F_NUM]) : (
+      t==3 ? sprintf(#l1,"PC%d",cc[F_NUM]) : (
+      t==4 ? ( cc[F_NUM]<8 ? sprintf(#l1,"P%d",cc[F_NUM]+1) : (cc[F_NUM]==8 ? strcpy(#l1,"P+") : strcpy(#l1,"P-")) ) :
+      strcpy(#l1,"SNK") )));
+      gfx_measurestr(#l1,tw,th); gfx_x=cx-tw/2; gfx_y=(t<=3 ? cy-11 : cy-5); gfx_drawstr(#l1);
+      t<=3 ? (
+        sprintf(#l2,"ch%d",cc[F_CH]+1);
+        gfx_measurestr(#l2,tw,th); gfx_x=cx-tw/2; gfx_y=cy+1; gfx_drawstr(#l2);
+      );
+    );
+  );
+);
+
+// ================= frame =================
+mdown = mouse_cap&1; mclick = (mdown && !lastdown); mrel = (!mdown && lastdown); lastdown=mdown;
+shift = mouse_cap&8; alt = mouse_cap&16;
+wheel = mouse_wheel; mouse_wheel=0;
+!mdown ? (drag_id=0);
+
+gfx_setfont(1,"Arial",14);
+gfx_setfont(2,"Arial",11);
+gfx_setfont(3,"Arial",15,'b');
+gfx_setfont(4,"Arial",9);
+gfx_setfont(1);
+
+gfx_set(.09,.09,.1); gfx_rect(0,0,gfx_w,gfx_h);
+
+// ---- page tabs ----
+gk=0; loop(8,
+  tx=14+gk*57; hot=inrect(tx,6,52,32);
+  (gk==cur && !snake_on) ? gfx_set(.95,.55,.18) : (hot ? gfx_set(.3,.3,.31) : gfx_set(.2,.2,.21));
+  gfx_rect(tx,6,52,32);
+  (gk==cur && !snake_on) ? gfx_set(.1,.1,.1) : gfx_set(.9,.88,.82);
+  gfx_setfont(3); sprintf(#t,"%d",gk+1); gfx_x=tx+5; gfx_y=7; gfx_drawstr(#t);
+  gfx_setfont(2); strcpy_substr(#t6,name_str(gk),0,8); gfx_x=tx+5; gfx_y=24; gfx_drawstr(#t6);
+  (mclick && hot) ? ( snake_on ? (req_exit=1); req_page=gk; mclick=0; );
+  gk+=1;
+);
+
+// ---- device body ----
+gfx_set(.16,.16,.17); gfx_rect(14,44,474,486);
+gfx_set(.3,.3,.32); gfx_roundrect(14,44,474,486,10);
+gfx_setfont(4); gfx_set(.85,.85,.82);
+gi=0; loop(8,
+  strcpy(#t,item("▲|▼|◀|▶|session|user 1|user 2|mixer",gi));
+  gfx_measurestr(#t,tw,th); gfx_x=BX0+gi*U+21-tw/2; gfx_y=48; gfx_drawstr(#t);
+  gi+=1;
+);
+gfx_set(.95,.45,.15);
+gi=0; loop(8,
+  gfx_x=BX0+8*U+42; gfx_y=BY0+gi*U+28;
+  gfx_drawstr(item("vol|pan|snd A|snd B|stop|trk on|solo|arm",gi));
+  gi+=1;
+);
+gfx_setfont(3); gfx_set(.92,.92,.9); gfx_x=30; gfx_y=504; gfx_drawstr("pup diogenes");
+gfx_set(.95,.45,.15); gfx_x=330; gfx_y=504; gfx_drawstr("CONTROL CENTRE");
+
+gi=0; loop(80, draw_ctl(gi); gi+=1; );
+
+// ---- selection on the picture ----
+over=hit(mx,my);
+inbody=(mx>=14 && mx<488 && my>=44 && my<530);
+(mclick && inbody) ? (
+  name_focus=0;
+  alt ? ( over>=0 ? ( req_press=over+1; gplay=over; ); ) : (
+    shift ? ( sel_mode=2; ax0=mx; ay0=my; anchor=over; moved=0; memcpy(SELB,SEL,80); ) : (
+      sel_mode=1; memset(SEL,0,80); over>=0 ? (SEL[over]=1);
+    );
+  );
+  mclick=0;
+);
+(mdown && sel_mode==1 && over>=0) ? (SEL[over]=1);
+(mdown && sel_mode==2) ? (
+  (abs(mx-ax0)>4 || abs(my-ay0)>4) ? (moved=1);
+  moved ? (
+    memcpy(SEL,SELB,80);
+    x0=min(ax0,mx); x1=max(ax0,mx); y0=min(ay0,my); y1=max(ay0,my);
+    gi=0; loop(80,
+      ctl_rect(gi); ccx=rx+21; ccy=ry+21;
+      (ccx>=x0-21 && ccx<=x1+21 && ccy>=y0-21 && ccy<=y1+21) ? (SEL[gi]=1);
+      gi+=1;
+    );
+    gfx_set(.3,.85,1,.6); gfx_rect(x0,y0,x1-x0,y1-y0,0); gfx_a=1;
+  );
+);
+mrel ? (
+  (sel_mode==2 && !moved && anchor>=0) ? (SEL[anchor]=!SEL[anchor]);
+  sel_mode=0;
+  gplay>=0 ? ( req_release=gplay+1; gplay=-1; );
+);
+
+// ---- page settings (below the device) ----
+LW=0;
+pm=PM+cur*64;
+lbl(14,540,"Page name");
+hot=inrect(90,538,200,22); box(90,538,200,22,name_focus);
+gfx_setfont(1); gfx_set(.96,.92,.84); gfx_x=96; gfx_y=542; gfx_drawstr(name_str(cur));
+(name_focus && floor(time_precise()*2)%2) ? gfx_drawstr("|");
+(mclick && hot) ? ( name_focus=1; mclick=0; );
+gr=check(306,542,"Scroll name on entry",pm[16],0); gr!=-9999 ? (pm[16]=gr);
+
+lbl(14,568,"On entry send:");
+gk=0; loop(4,
+  ey=590+gk*24; e=pm+20+gk*4;
+  gr=menuf(200+gk*4,14,ey,110,"",e[0],0,"None|Note|CC|Program"); gr!=-9999 ? (e[0]=gr);
+  e[0]>0 ? (
+    lbl(132,ey,"ch"); gr=numf(201+gk*4,152,ey,44,"",e[1],0,0,15,2); gr!=-9999 ? (e[1]=gr);
+    lbl(204,ey,(e[0]==1 ? "note" : (e[0]==2 ? "cc" : "prog")));
+    gr=numf(202+gk*4,244,ey,70,"",e[2],0,0,127,(e[0]==1 ? 1 : 0)); gr!=-9999 ? (e[2]=gr);
+    e[0]!=3 ? (
+      lbl(322,ey,(e[0]==1 ? "vel" : "val"));
+      gr=numf(203+gk*4,352,ey,60,"",e[3],0,0,127,0); gr!=-9999 ? (e[3]=gr);
+    );
+  );
+  gk+=1;
+);
+
+// ---- right panel: selection ----
+X1=510; X2=760; CW=230;
+nsel_all=0; gi=0; loop(80, SEL[gi] ? (nsel_all+=1); gi+=1; );
+hdr(X1,12,"SELECTION");
+gfx_setfont(1); gfx_set(.7,.7,.68); gfx_x=X1+90; gfx_y=13; gfx_drawstr(sprintf(#t,"%d control%s",nsel_all,(nsel_all==1 ? "" : "s")));
+button(X1,38,50,"All") ? memset(SEL,1,80);
+button(X1+56,38,50,"None") ? memset(SEL,0,80);
+button(X1+112,38,56,"Clear") ? ( gi=0; loop(80, SEL[gi] ? default_ctl(cur,gi); gi+=1; ); );
+button(X1+188,38,92,"Copy page") ? ( memcpy(CLIP,CFG+cur*80*NF,80*NF); memcpy(PMCLIP,PM+cur*64,64); clip_ok=1; );
+button(X1+286,38,92,"Paste page") ? ( clip_ok ? ( memcpy(CFG+cur*80*NF,CLIP,80*NF); memcpy(PM+cur*64+16,PMCLIP+16,48); ); );
+button(X1+384,38,80,"Snake") ? ( snake_on ? (req_exit=1) : (req_snake=1); );
+
+// ---- inspector ----
+LW=90;
+y0=72;
+insp_menu(1,X1,y0,CW,"Type",F_TYPE,"None|Note|CC|Program|Go to page|Snake");
+finfo(F_TYPE); tk=(fmixed ? 1 : fv);
+insp_num(2,X1,y0+26,CW,"Channel",F_CH,0,15,2);
+tk==4 ? insp_num(3,X1,y0+52,CW,"Target",F_NUM,0,9,3) :
+        insp_num(3,X1,y0+52,CW,(tk==1 ? "Note" : "Number"),F_NUM,0,127,(tk==1 ? 1 : 0));
+insp_num(4,X1,y0+78,CW,(tk==1 ? "Velocity" : "On value"),F_ON,0,127,0);
+insp_num(5,X1,y0+104,CW,"Off value",F_OFF,0,127,0);
+insp_num(6,X1,y0+130,CW,"Humanise",F_HUM,0,40,5);
+
+insp_menu(7,X2,y0,CW,"Mode",F_MODE,"Momentary|Toggle|One-shot");
+insp_menu(8,X2,y0+26,CW,"Length",F_LEN,"1/32|1/16|1/8|1/4|1/2|1 bar|2 bars|4 bars");
+insp_menu(9,X2,y0+52,CW,"Radio group",F_GRP,"None|1|2|3|4|5|6|7|8");
+insp_menu(10,X2,y0+78,CW,"Effect",F_FX,"None|Drop|Crosshair|Spiral");
+
+lbl(X1,y0+166,"Off colour");
+finfo(F_COFF); gr=swatch(X1+90,y0+166,fv,fmixed); gr!=-9999 ? setsel(F_COFF,gr);
+finfo(F_FOFF); gr=check(X1+90,y0+250,"Flash",fv,fmixed); gr!=-9999 ? setsel(F_FOFF,gr);
+lbl(X2,y0+166,"On colour");
+finfo(F_CON); gr=swatch(X2+90,y0+166,fv,fmixed); gr!=-9999 ? setsel(F_CON,gr);
+finfo(F_FON); gr=check(X2+90,y0+250,"Flash",fv,fmixed); gr!=-9999 ? setsel(F_FON,gr);
+
+// ---- tools ----
+ty=362;
+gfx_set(.25,.25,.27); gfx_rect(X1,ty-10,480,1);
+hdr(X1,ty,"FILL");
+gr=menuf(20,X1,ty+26,CW,"Fill",fill_t,0,"Note / number|Channel|On value"); gr!=-9999 ? (fill_t=gr);
+fill_t==1 ? ( gr=numf(21,X1,ty+52,CW,"Root",fill_root,0,0,15,2) ) :
+            ( gr=numf(21,X1,ty+52,CW,"Root",fill_root,0,0,127,(fill_t==0 ? 1 : 0)) );
+gr!=-9999 ? (fill_root=gr);
+gr=numf(22,X1,ty+78,CW,"Across",fill_ac,0,-24,24,4); gr!=-9999 ? (fill_ac=gr);
+gr=numf(23,X1,ty+104,CW,"Up",fill_up,0,-24,24,4); gr!=-9999 ? (fill_up=gr);
+gr=menuf(24,X1,ty+130,CW,"Origin",fill_org,0,"Bottom-left|Bottom-right|Top-left|Top-right"); gr!=-9999 ? (fill_org=gr);
+do_fill = button(X1+LW,ty+158,CW-LW,"Apply Fill");
+
+hdr(X2,ty,"SCALE");
+gr=menuf(25,X2,ty+26,CW,"Scale",sc_type,0,"Off|Major|Minor|Dorian|Mixolydian|Harmonic minor|Major pent.|Minor pent.|Blues"); gr!=-9999 ? (sc_type=gr);
+gr=menuf(26,X2,ty+52,CW,"Key",sc_key,0,"C|C#|D|D#|E|F|F#|G|G#|A|A#|B"); gr!=-9999 ? (sc_key=gr);
+hdr(X2,ty+86,"PROPAGATE");
+gr=menuf(27,X2,ty+112,CW,"Direction",prop_dir,0,"Up|Down|Left|Right"); gr!=-9999 ? (prop_dir=gr);
+gr=numf(28,X2,ty+138,CW,"Step",prop_step,0,-24,24,4); gr!=-9999 ? (prop_step=gr);
+do_prop = button(X2+LW,ty+164,CW-LW,"Apply Propagate");
+
+// bounding box of selection
+minx=99; maxx=-99; miny=99; maxy=-99;
+gi=0; loop(80, SEL[gi] ? ( ixy(gi); minx=min(minx,gx); maxx=max(maxx,gx); miny=min(miny,gy); maxy=max(maxy,gy); ); gi+=1; );
+
+do_fill ? (
+  gi=0; loop(80,
+    SEL[gi] ? (
+      ixy(gi);
+      cxo = ((fill_org==1 || fill_org==3) ? maxx-gx : gx-minx);
+      cyo = (fill_org<2 ? maxy-gy : gy-miny);
+      gc=CFG+(cur*80+gi)*NF;
+      fill_t==0 ? (
+        gv = (sc_type>0 ? deg_note(note_deg(fill_root)+cxo*fill_ac+cyo*fill_up) : fill_root+cxo*fill_ac+cyo*fill_up);
+        gc[F_NUM]=min(127,max(0,gv)); gc[F_TYPE]==0 ? (gc[F_TYPE]=1);
+      ) : (
+        fill_t==1 ? ( gc[F_CH]=min(15,max(0,fill_root+cxo*fill_ac+cyo*fill_up)); ) :
+                    ( gc[F_ON]=min(127,max(0,fill_root+cxo*fill_ac+cyo*fill_up)); );
+      );
+    );
+    gi+=1;
+  );
+);
+
+do_prop ? (
+  gi=0; loop(80,
+    SEL[gi] ? (
+      ixy(gi);
+      prop_dir==0 ? ( si=xyi(gx,maxy); kk=maxy-gy; ) : (
+      prop_dir==1 ? ( si=xyi(gx,miny); kk=gy-miny; ) : (
+      prop_dir==2 ? ( si=xyi(maxx,gy); kk=maxx-gx; ) :
+                    ( si=xyi(minx,gy); kk=gx-minx; ) ));
+      (si>=0 && kk>0) ? (
+        gc=CFG+(cur*80+gi)*NF; sc=CFG+(cur*80+si)*NF;
+        memcpy(gc,sc,NF);
+        gv = ((sc_type>0 && sc[F_TYPE]==1) ? deg_note(note_deg(sc[F_NUM])+kk*prop_step) : sc[F_NUM]+kk*prop_step);
+        gc[F_NUM]=min(127,max(0,gv));
+      );
+    );
+    gi+=1;
+  );
+);
+
+// ---- footer ----
+gfx_setfont(2); gfx_set(.55,.55,.53);
+gfx_x=X1; gfx_y=600; gfx_drawstr("click / drag paints selection   shift-click toggles   shift-drag rectangle   alt-click plays");
+gfx_x=X1; gfx_y=616; gfx_drawstr("drag or scroll a number to change it   with a scale on, steps count scale degrees");
+gfx_x=X1; gfx_y=632; gfx_drawstr("Propagate copies the edge row/column of the selection, adding Step per row/column");
+gfx_x=X1; gfx_y=656; gfx_set(.75,.75,.72);
+gfx_drawstr(sprintf(#t,"LED out: bus %d     Music out: bus %d     Feedback in: bus %d",led_bus,mus_bus,fb_bus));
+snake_on ? ( gfx_set(.95,.55,.18); gfx_x=X1; gfx_y=672;
+  gfx_drawstr(sprintf(#t,"SNAKE   score %d   best %d   (arrows, space restarts, esc exits)",sn_score,sn_best)); );
+
+// ---- keyboard ----
+while ((ch=gfx_getchar())>0) (
+  name_focus ? (
+    nn=name_len(cur);
+    ch==8 ? ( nn>0 ? (pm[nn-1]=0); ) : (
+      (ch==13 || ch==27) ? (name_focus=0) : (
+        (ch>=32 && ch<127 && nn<15) ? (pm[nn]=ch);
+      );
+    );
+  ) : (
+    snake_on ? (
+      ch==30064 ? (req_key=1);
+      ch==1685026670 ? (req_key=2);
+      ch==1818584692 ? (req_key=3);
+      ch==1919379572 ? (req_key=4);
+      ch==32 ? (req_key=5);
+      ch==27 ? (req_key=8);
+    );
+  );
+);
