@@ -1,0 +1,802 @@
+desc:TD3Sequencer v1.0 - 16-pattern acid step sequencer and SysEx pattern librarian for Behringer TD-3
+//author: PupDiogenes
+//tags: MIDI sequencer TD-3 303 acid sysex
+//
+// Plays patterns to a Behringer TD-3 as MIDI notes, in sync with REAPER's transport, and
+// writes/reads patterns and settings to/from the TD-3's own memory over SysEx.
+//
+// How the TD-3 hears it:
+//   ACCENT = note velocity at or above the TD-3's accent threshold (set below, SETTINGS panel).
+//            Normal Velocity must be under the threshold, Accent Velocity at or over it.
+//   SLIDE  = the note is held until after the next note starts (legato). Needs TD-3 firmware 1.2.6+.
+//   TIE    = the step continues the previous note.  REST = silence.
+//   The synth knobs (cutoff, resonance, env mod, decay, accent, tuning) are analog: they do not
+//   send or receive MIDI, so they stay hands-on.
+//
+// SysEx (SEND / READ / SETTINGS): works over the TD-3's USB MIDI port only. Set the track's
+// MIDI hardware output to the TD-3 USB port, and for READ the track input must be the TD-3 USB
+// port too (record-arm + monitor on). TD-3 SysEx arriving at the track is never passed through,
+// so a pattern dump can never bounce back into the TD-3. SEND overwrites the chosen slot.
+// The pattern format is unofficial (303patterns.com/td3-midi.html, Brad Isbell; Acid Injector;
+// subatomicglue's TD-3 editor). Tie encoding is the least certain part.
+//
+// Control notes (consumed, never sent on). Base note B is adjustable 72-110 (default 96):
+//   B+0..15   pattern 1-16
+//   B+16      sequencer play
+//   B+17      sequencer stop
+//
+// Mouse:
+//   Pitch lane        click/drag = set pitch (makes the step a NOTE), right-click/drag = REST,
+//                     wheel = pitch +-1 (shift = octave)
+//   ACC / SLD rows    click = toggle, drag = paint the same value across steps
+//   TIME row          click = cycle NOTE > TIE > REST, drag = paint, right-click = REST
+//   Readouts          drag or wheel, double-click = type value (digits, Backspace, Enter, Esc)
+//   Pattern buttons   click = select
+//   < >  rotate steps,  - +  transpose pattern a semitone (shift = octave)
+
+slider1:1<1,16,1>MIDI Out Channel
+slider2:96<72,110,1>Control Base Note
+slider3:0<0,16,1{Omni,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}>Control Channel
+slider4:1<1,16,1>Pattern
+slider5:80<1,127,1>Normal Velocity
+slider6:127<1,127,1>Accent Velocity
+slider7:0<-24,24,1>Transpose (semitones)
+slider8:50<10,95,1>Gate Length (%)
+slider9:1<0,1,1{Off,On}>MIDI Thru
+
+in_pin:none
+out_pin:none
+
+@init
+ext_noinit = 1;
+gfx_clear = 1579290; // 0x18181A
+
+// ---------------- memory map ----------------
+m_pitch = 0;      // 16 pat * 16 step  MIDI note 24..60
+m_state = 256;    // 16 pat * 16 step  0 = NOTE, 1 = TIE, 2 = REST
+m_acc   = 512;    // 16 pat * 16 step
+m_sld   = 768;    // 16 pat * 16 step
+m_len   = 1024;   // 16  pattern length 1..16
+m_trip  = 1040;   // 16  triplet flag
+m_clip  = 1100;   // 66  clipboard: pitch, state, acc, sld [16 each], len, trip
+m_eofs  = 1200;   // 128 event offsets in this block
+m_ek    = 1330;   // 128 event step counters
+m_ekind = 1460;   // 128 0 = step start, 1 = gate end
+m_pool  = 1600;   // 16  packed pitch pool (SysEx)
+m_pacc  = 1620;   // 16
+m_psld  = 1640;   // 16
+m_q     = 1700;   // 32  SysEx job queue
+m_tx    = 2000;   // 256 SysEx out
+m_rx    = 3000;   // 4096 MIDI in
+
+LANE_LO = 24; LANE_HI = 60;
+
+!inited ? (
+  p = 0;
+  loop(16,
+    i = 0;
+    loop(16,
+      m_pitch[p*16 + i] = 36; m_state[p*16 + i] = 2; m_acc[p*16 + i] = 0; m_sld[p*16 + i] = 0;
+      i += 1;
+    );
+    m_len[p] = 16; m_trip[p] = 0;
+    p += 1;
+  );
+  // demo line in pattern 1
+  i = 0;
+  loop(16,
+    m_pitch[i] = (i % 4 == 0 ? 36 : (i % 4 == 1 ? 48 : (i % 4 == 2 ? 39 : 43)));
+    m_state[i] = ((i == 6 || i == 13) ? 2 : (i == 10 ? 1 : 0));
+    i += 1;
+  );
+  m_acc[0] = 1; m_acc[8] = 1; m_acc[12] = 1;
+  m_sld[3] = 1; m_sld[11] = 1; m_sld[14] = 1;
+
+  tg = 0; tslot = 0; tsec = 0;          // TD-3 target: group I..IV, pattern 1..8, section A/B
+  accThr = 100; bendR = 2; clkSrc = 0;  // settings to send
+  inited = 1;
+);
+
+// non-persistent state
+held = -1; keepHeld = 0; curSlide = 0;
+seqRun = 1; wasPlaying = 0; discont = 1;
+lastS = -1000000000; lastG = -1000000000; expectB = -1000000000;
+prevRate = -1; prevCh = -1;
+curStep = 0; dStep = 0;
+dragKind = 0; editKind = 0; lastClickT = -1;
+qN = 0; qHead = 0; awaiting = 0; sentT = 0; stopReq = 0;
+fwMaj = -1; cfgOut = -1;
+strcpy(#status, "Ready. SEND/READ need the TD-3's USB MIDI port on this track.");
+pat = max(0, min(15, floor(slider4 + 0.5) - 1));
+
+// ---------------- engine functions ----------------
+function clampv(v, lo, hi) ( v < lo ? lo : (v > hi ? hi : v); );
+
+function noteOff(o) (
+  held >= 0 ? ( midisend(o, 128 + ch, held, 0); held = -1; );   // 0x80
+  keepHeld = 0;
+);
+
+function stepStart(o, k) local(b, s, st, n, v, ns, nst, plen) (
+  plen = m_len[pat];
+  s = k - floor(k / plen) * plen;
+  curStep = s;
+  seqRun ? (
+    b = pat * 16;
+    st = m_state[b + s];
+    st == 0 ? (
+      n = clampv(m_pitch[b + s] + trans, 0, 127);
+      v = (m_acc[b + s] ? accVel : normVel);
+      held != n ? (
+        midisend(o, 144 + ch, n, v);                 // 0x90: new note first ...
+        held >= 0 ? midisend(o, 128 + ch, held, 0);  // ... then release the slid-from note
+        held = n;
+      );                                             // slide into the same pitch = no retrigger
+      curSlide = m_sld[b + s];
+    ) : ( st == 2 ? noteOff(o); );
+    // TIE: keep whatever is held
+    ns = (s + 1 >= plen ? 0 : s + 1);
+    nst = m_state[b + ns];
+    keepHeld = (held >= 0 && (nst == 1 || (curSlide && nst == 0)));
+  );
+);
+
+function stepGate(o) ( (held >= 0 && !keepHeld) ? noteOff(o); );
+
+function fireEvent(i) (
+  m_ekind[i] ? stepGate(m_eofs[i]) : stepStart(m_eofs[i], m_ek[i]);
+);
+
+// ---------------- SysEx ----------------
+function txHeader() (
+  m_tx[0] = 240; m_tx[1] = 0; m_tx[2] = 32; m_tx[3] = 50; m_tx[4] = 0; m_tx[5] = 1; m_tx[6] = 10;
+);
+
+function isTD3(len) (
+  len >= 9 && m_rx[0] == 240 && m_rx[1] == 0 && m_rx[2] == 32 && m_rx[3] == 50 &&
+  m_rx[4] == 0 && m_rx[5] == 1 && m_rx[6] == 10;
+);
+
+// tie/rest masks: 4 bytes, low nibbles = steps 7654 3210 FEDC BA98
+// which 0 = rest mask (1 = rest), which 1 = trigger mask (1 = new note, 0 = tie)
+function maskBit(b, s, len, which) local(st) (
+  s >= len ? 1 : (
+    st = m_state[b + s];
+    which == 0 ? (st == 2 ? 1 : 0) : (st == 1 ? 0 : 1);
+  );
+);
+function maskNib(b, s0, len, which) (
+  maskBit(b, s0, len, which) + maskBit(b, s0 + 1, len, which) * 2 +
+  maskBit(b, s0 + 2, len, which) * 4 + maskBit(b, s0 + 3, len, which) * 8;
+);
+function packMask(off, b, len, which) (
+  m_tx[off]     = maskNib(b, 4, len, which);
+  m_tx[off + 1] = maskNib(b, 0, len, which);
+  m_tx[off + 2] = maskNib(b, 12, len, which);
+  m_tx[off + 3] = maskNib(b, 8, len, which);
+);
+function rxBit(off, s) local(bi) (
+  bi = (s < 4 ? 1 : (s < 8 ? 0 : (s < 12 ? 3 : 2)));
+  (m_rx[off + bi] >> (s & 3)) & 1;
+);
+
+function slotByte() ( tslot + tsec * 8; );
+
+// 0x78 pattern message, 123 bytes. Pitches/accents/slides are a pool in NOTE order.
+function buildPattern(pp) local(b, i, n, len, v, tr) (
+  txHeader();
+  m_tx[7] = 120; m_tx[8] = tg; m_tx[9] = slotByte(); m_tx[10] = 0; m_tx[11] = 0;
+  b = pp * 16; len = m_len[pp]; tr = m_trip[pp];
+  (tr && len > 15) ? len = 15;
+  n = 0; i = 0;
+  loop(16,
+    (i < len && m_state[b + i] == 0) ? (
+      m_pool[n] = m_pitch[b + i]; m_pacc[n] = m_acc[b + i]; m_psld[n] = m_sld[b + i]; n += 1;
+    );
+    i += 1;
+  );
+  while (n < 16) ( m_pool[n] = 36; m_pacc[n] = 0; m_psld[n] = 0; n += 1; );   // 0x18 filler
+  i = 0;
+  loop(16,
+    v = clampv(m_pool[i] - 12, 0, 127);       // TD-3 pitch = MIDI note - 12
+    m_tx[12 + i * 2] = (v >> 4) & 15; m_tx[13 + i * 2] = v & 15;
+    m_tx[44 + i * 2] = 0; m_tx[45 + i * 2] = (m_pacc[i] ? 1 : 0);
+    m_tx[76 + i * 2] = 0; m_tx[77 + i * 2] = (m_psld[i] ? 1 : 0);
+    i += 1;
+  );
+  m_tx[108] = 0; m_tx[109] = (tr ? 1 : 0);
+  m_tx[110] = (len >> 4) & 15; m_tx[111] = len & 15;
+  m_tx[112] = 0; m_tx[113] = 0;
+  packMask(114, b, len, 1);
+  packMask(118, b, len, 0);
+  m_tx[122] = 247;
+  123;
+);
+
+function decodePattern(pp) local(b, i, n, len, last, rest, trig, v) (
+  b = pp * 16;
+  len = ((m_rx[110] & 15) << 4) | (m_rx[111] & 15);
+  (len < 1 || len > 16) ? len = 16;
+  m_len[pp] = len;
+  m_trip[pp] = m_rx[109] & 1;
+  n = 0; last = 36; i = 0;
+  loop(16,
+    rest = rxBit(118, i);
+    trig = rxBit(114, i);
+    m_acc[b + i] = 0; m_sld[b + i] = 0;
+    rest ? ( m_state[b + i] = 2; m_pitch[b + i] = last; )
+    : (!trig ? ( m_state[b + i] = 1; m_pitch[b + i] = last; )
+    : (
+      v = ((((m_rx[12 + n * 2] & 15) << 4) | (m_rx[13 + n * 2] & 15)) & 127) + 12;
+      v = clampv(v, LANE_LO, LANE_HI);
+      m_state[b + i] = 0; m_pitch[b + i] = v;
+      m_acc[b + i] = m_rx[45 + n * 2] & 1;
+      m_sld[b + i] = m_rx[77 + n * 2] & 1;
+      n < 15 ? n += 1;
+      last = v;
+    ));
+    i += 1;
+  );
+);
+
+function groupName(g) ( g == 0 ? "I" : (g == 1 ? "II" : (g == 2 ? "III" : "IV")); );
+function slotName() (
+  sprintf(#slotnm, "%s-%d%s", groupName(tg), tslot + 1, tsec ? "B" : "A");
+  #slotnm;
+);
+
+// jobs: 1 send pattern, 2 read pattern, 3 accent thr, 4 bend, 5 clock, 6 get config, 7 get firmware
+function queueJob(j) ( qN < 32 ? ( m_q[qN] = j; qN += 1; ); );
+
+function runQueue() local(j, n) (
+  (awaiting && time_precise() - sentT > 1.5) ? (
+    sprintf(#status, "No answer from the TD-3. Is this track's MIDI in/out its USB port?");
+    awaiting = 0; qN = 0; qHead = 0;
+  );
+  (!awaiting && qHead < qN) ? (
+    j = m_q[qHead]; qHead += 1;
+    txHeader(); n = 0;
+    j == 1 ? ( n = buildPattern(pat); sendPat = pat; );
+    j == 2 ? ( m_tx[7] = 119; m_tx[8] = tg; m_tx[9] = slotByte(); m_tx[10] = 247; n = 11; readPat = pat; );
+    j == 3 ? ( m_tx[7] = 28; m_tx[8] = accThr; m_tx[9] = 247; n = 10; );
+    j == 4 ? ( m_tx[7] = 17; m_tx[8] = bendR; m_tx[9] = 0; m_tx[10] = 247; n = 11; );
+    j == 5 ? ( m_tx[7] = 27; m_tx[8] = clkSrc; m_tx[9] = 247; n = 10; );
+    j == 6 ? ( m_tx[7] = 117; m_tx[8] = 247; n = 9; );
+    j == 7 ? ( m_tx[7] = 8; m_tx[8] = 0; m_tx[9] = 247; n = 10; );
+    n > 0 ? (
+      midisend_buf(0, m_tx, n);
+      awaiting = j; sentT = time_precise();
+    );
+  );
+  (!awaiting && qHead >= qN) ? ( qN = 0; qHead = 0; );
+);
+
+function handleTD3(len) local(c) (
+  c = m_rx[7];
+  c == 1 ? (
+    awaiting == 1 ? sprintf(#status, "TD-3 stored pattern %d in slot %s.", sendPat + 1, slotName());
+    (awaiting >= 3 && awaiting <= 5 && qHead >= qN) ? sprintf(#status, "TD-3 settings updated.");
+    awaiting = 0;
+  );
+  (c == 120 && len >= 123) ? (
+    decodePattern(readPat);
+    sprintf(#status, "Read slot %s into pattern %d.", slotName(), readPat + 1);
+    awaiting = 0;
+  );
+  (c == 118 && len >= 18) ? (
+    cfgOut = m_rx[8]; cfgIn = m_rx[9]; cfgTr = m_rx[10] - 12;
+    bendR = clampv(m_rx[11], 0, 12); clkSrc = clampv(m_rx[16], 0, 3); accThr = clampv(m_rx[17], 0, 127);
+    awaiting = 0;
+  );
+  (c == 9 && len >= 12) ? (
+    fwMaj = m_rx[9]; fwMin = m_rx[10]; fwRev = m_rx[11];
+    sprintf(#status, "TD-3 firmware %d.%d.%d%s", fwMaj, fwMin, fwRev,
+            (fwMaj == 1 && (fwMin < 2 || (fwMin == 2 && fwRev < 6))) ? "  (slides need 1.2.6+)" : "");
+    awaiting = 0;
+  );
+);
+
+// ---------------- edit functions ----------------
+function selectPattern(np) (
+  pat = np; slider4 = np + 1; sliderchange(slider4);
+);
+
+function setNote(s, n) local(i) (
+  i = pat * 16 + s;
+  m_pitch[i] = clampv(n, LANE_LO, LANE_HI);
+  m_state[i] = 0;
+);
+
+function doCopy() (
+  memcpy(m_clip, m_pitch + pat * 16, 16); memcpy(m_clip + 16, m_state + pat * 16, 16);
+  memcpy(m_clip + 32, m_acc + pat * 16, 16); memcpy(m_clip + 48, m_sld + pat * 16, 16);
+  m_clip[64] = m_len[pat]; m_clip[65] = m_trip[pat];
+  hasClip = 1;
+  sprintf(#status, "Copied pattern %d.", pat + 1);
+);
+function doPaste() (
+  hasClip ? (
+    memcpy(m_pitch + pat * 16, m_clip, 16); memcpy(m_state + pat * 16, m_clip + 16, 16);
+    memcpy(m_acc + pat * 16, m_clip + 32, 16); memcpy(m_sld + pat * 16, m_clip + 48, 16);
+    m_len[pat] = m_clip[64]; m_trip[pat] = m_clip[65];
+    sprintf(#status, "Pasted into pattern %d.", pat + 1);
+  );
+);
+function doClear() local(i) (
+  i = 0; loop(16, m_state[pat*16 + i] = 2; m_acc[pat*16 + i] = 0; m_sld[pat*16 + i] = 0; i += 1;);
+);
+function rotArr(a, dir) local(t, i) (
+  dir > 0 ? (
+    t = a[15]; i = 15; loop(15, a[i] = a[i - 1]; i -= 1;); a[0] = t;
+  ) : (
+    t = a[0]; i = 0; loop(15, a[i] = a[i + 1]; i += 1;); a[15] = t;
+  );
+);
+function doRotate(dir) (
+  rotArr(m_pitch + pat*16, dir); rotArr(m_state + pat*16, dir);
+  rotArr(m_acc + pat*16, dir); rotArr(m_sld + pat*16, dir);
+);
+function doTranspose(d) local(i) (
+  i = 0; loop(16, m_pitch[pat*16 + i] = clampv(m_pitch[pat*16 + i] + d, LANE_LO, LANE_HI); i += 1;);
+);
+function doRandom() local(i, r, deg) (
+  i = 0;
+  loop(16,
+    r = rand(1);
+    m_state[pat*16 + i] = (r < 0.68 ? 0 : (r < 0.8 && i > 0 ? 1 : 2));
+    deg = floor(rand(5));
+    m_pitch[pat*16 + i] = 36 + (deg == 0 ? 0 : (deg == 1 ? 3 : (deg == 2 ? 5 : (deg == 3 ? 7 : 10))))
+                          + (rand(1) < 0.25 ? 12 : 0);
+    m_acc[pat*16 + i] = (rand(1) < 0.25);
+    m_sld[pat*16 + i] = (rand(1) < 0.2);
+    i += 1;
+  );
+);
+
+function getVal(id) (
+  id == 1 ? m_len[pat] : (id == 2 ? tg + 1 : (id == 3 ? tslot + 1 :
+  (id == 4 ? accThr : (id == 5 ? bendR : (id == 6 ? clkSrc : slider1)))));
+);
+function setVal(id, v) (
+  v = floor(v + 0.5);
+  id == 1 ? ( m_len[pat] = clampv(v, 1, 16); );
+  id == 2 ? ( tg = clampv(v, 1, 4) - 1; );
+  id == 3 ? ( tslot = clampv(v, 1, 8) - 1; );
+  id == 4 ? ( accThr = clampv(v, 0, 127); );
+  id == 5 ? ( bendR = clampv(v, 0, 12); );
+  id == 6 ? ( clkSrc = clampv(v, 0, 3); );
+  id == 7 ? ( slider1 = clampv(v, 1, 16); sliderchange(slider1); );
+);
+
+// ---------------- drawing helpers ----------------
+function setcol(r, g, b) ( gfx_r = r / 255; gfx_g = g / 255; gfx_b = b / 255; gfx_a = 1; );
+function frect(x, y, w, h) ( gfx_rect(ox + x * sc, oy + y * sc, max(1, w * sc), max(1, h * sc)); );
+function sline(x1, y1, x2, y2) ( gfx_line(ox + x1 * sc, oy + y1 * sc, ox + x2 * sc, oy + y2 * sc, 1); );
+function fcirc(x, y, r) ( gfx_circle(ox + x * sc, oy + y * sc, r * sc, 1, 1); );
+function textAt(x, y, w, h, s, align) local(tw, th) (
+  gfx_measurestr(s, tw, th);
+  gfx_x = (align == 0 ? ox + (x + w / 2) * sc - tw / 2 : (align < 0 ? ox + x * sc : ox + (x + w) * sc - tw));
+  gfx_y = oy + (y + h / 2) * sc - th / 2;
+  gfx_drawstr(s);
+);
+function hit(x, y, w, h) ( mx >= x && mx < x + w && my >= y && my < y + h; );
+
+function isDbl(t) local(r, now) (
+  now = time_precise();
+  r = (t == lastClickT && now - lastClickTime < 0.35);
+  lastClickT = (r ? -1 : t);
+  lastClickTime = now;
+  r;
+);
+
+function openEdit(id, x, y, w, h) (
+  editKind = 1; editId = id; editVal = 0; editLen = 0;
+  editX = x; editY = y; editW = w; editH = h;
+  dragKind = 0;
+  while (gfx_getchar() > 0) ( 0; );
+);
+
+function commitEdit() (
+  (editLen > 0) ? setVal(editId, editVal);
+  editKind = 0;
+);
+
+// silver push button; returns 1 on click
+function button(x, y, w, h, s, lit) local(over) (
+  over = hit(x, y, w, h);
+  lit ? setcol(255, 112, 28) : (over ? setcol(222, 224, 226) : setcol(178, 180, 184));
+  frect(x, y, w, h);
+  setcol(70, 70, 74); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  setcol(20, 20, 22); gfx_setfont(1); textAt(x, y, w, h, s, 0);
+  (over && mdown) ? ( mdown = 0; 1; ) : 0;
+);
+
+// black LCD-style readout with orange digits
+function readout(id, x, y, w, h, label, s) local(over) (
+  over = hit(x, y, w, h);
+  setcol(30, 30, 30); gfx_setfont(5); textAt(x, y - 13, w, 12, label, 0);
+  setcol(16, 10, 6); frect(x, y, w, h);
+  over ? ( setcol(255, 150, 60); ) : ( setcol(255, 112, 28); );
+  gfx_setfont(2); textAt(x, y, w, h, s, 0);
+  over ? (
+    (mdown && isDbl(100 + id)) ? ( openEdit(id, x, y, w, h); mdown = 0; )
+    : (mdown ? ( dragKind = 3; dragId = id; dragAcc = getVal(id); dragLastY = mouse_y; mdown = 0; ));
+    wheel != 0 ? ( setVal(id, getVal(id) + wheel); wheel = 0; );
+  );
+);
+
+function noteName(n) local(pc) (
+  pc = n % 12;
+  sprintf(#nn, "%s%d",
+    pc == 0 ? "C" : (pc == 1 ? "C#" : (pc == 2 ? "D" : (pc == 3 ? "D#" : (pc == 4 ? "E" : (pc == 5 ? "F" :
+    (pc == 6 ? "F#" : (pc == 7 ? "G" : (pc == 8 ? "G#" : (pc == 9 ? "A" : (pc == 10 ? "A#" : "B")))))))))),
+    floor(n / 12) - 1);
+  #nn;
+);
+
+@slider
+np = max(0, min(15, floor(slider4 + 0.5) - 1));
+np != pat ? ( pat = np; );
+
+@block
+ch = clampv(floor(slider1 + 0.5) - 1, 0, 15);
+normVel = clampv(floor(slider5 + 0.5), 1, 127);
+accVel = clampv(floor(slider6 + 0.5), 1, 127);
+trans = floor(slider7 + 0.5);
+gate = clampv(slider8 / 100, 0.1, 0.95);
+thru = (slider9 > 0.5);
+playing = ((play_state & 1) ? 1 : 0);
+rate = (m_trip[pat] ? 6 : 4);   // steps per beat: 16ths, or 16th triplets
+
+ch != prevCh ? ( (prevCh >= 0 && held >= 0) ? ( midisend(0, 128 + prevCh, held, 0); held = -1; ); prevCh = ch; );
+rate != prevRate ? ( prevRate = rate; discont = 1; );
+stopReq ? ( stopReq = 0; seqRun = 0; noteOff(0); );
+(playing && !wasPlaying) ? ( discont = 1; );
+(!playing && wasPlaying) ? ( noteOff(0); );
+wasPlaying = playing;
+(dragKind != 0 && time_precise() - gfxTime > 0.5) ? ( dragKind = 0; );
+
+runQueue();   // SysEx goes out at offset 0, before any note in this block
+
+// ---- schedule step starts and gate ends inside this block ----
+nE = 0;
+playing ? (
+  bps = tempo / (60 * srate);
+  startB = beat_position;
+  (discont || abs(startB - expectB) > 0.05) ? (
+    discont = 0;
+    noteOff(0);
+    kf = floor(startB * rate + 0.000001);
+    lastS = kf - 1 + (abs(startB * rate - kf) > 0.000001 ? 1 : 0);   // mid-step: wait for next step
+    lastG = lastS;
+    curStep = kf - floor(kf / m_len[pat]) * m_len[pat];
+  );
+  endB = startB + samplesblock * bps;
+  k = floor(startB * rate) - 1;
+  while (k <= endB * rate + 1 && nE < 120) (
+    tS = k / rate;
+    (k > lastS && tS >= startB - 0.0000001 && tS < endB) ? (
+      m_eofs[nE] = clampv(floor((tS - startB) / bps), 0, samplesblock - 1); m_ek[nE] = k; m_ekind[nE] = 0;
+      nE += 1; lastS = k;
+    );
+    tG = (k + gate) / rate;
+    (k > lastG && k <= lastS && tG >= startB - 0.0000001 && tG < endB) ? (
+      m_eofs[nE] = clampv(floor((tG - startB) / bps), 0, samplesblock - 1); m_ek[nE] = k; m_ekind[nE] = 1;
+      nE += 1; lastG = k;
+    );
+    k += 1;
+  );
+  expectB = endB;
+);
+
+// ---- merge incoming MIDI with generated events, in offset order ----
+cBase = clampv(floor(slider2 + 0.5), 72, 110);
+cCh = floor(slider3 + 0.5);
+ei = 0;
+while ((rl = midirecv_buf(ofs, m_rx, 4096)) > 0) (
+  while (ei < nE && m_eofs[ei] <= ofs) ( fireEvent(ei); ei += 1; );
+  m_rx[0] == 240 ? (
+    isTD3(rl) ? handleTD3(rl) : ( thru ? midisend_buf(ofs, m_rx, rl); );   // TD-3 SysEx is never echoed
+  ) : (
+    m1 = m_rx[0]; m2 = m_rx[1]; m3 = m_rx[2];
+    st = (m1 & 240); mc = (m1 & 15);
+    rel = m2 - cBase;
+    consumed = 0;
+    (rl == 3 && (st == 144 || st == 128) && rel >= 0 && rel <= 17 && (cCh == 0 || mc == cCh - 1)) ? (
+      consumed = 1;
+      (st == 144 && m3 > 0) ? (
+        rel < 16 ? ( selectPattern(rel); )
+        : (rel == 16 ? ( seqRun = 1; )
+        : ( seqRun = 0; noteOff(ofs); ));
+      );
+    );
+    (!consumed && thru) ? midisend_buf(ofs, m_rx, rl);
+  );
+);
+while (ei < nE) ( fireEvent(ei); ei += 1; );
+
+@serialize
+sver = 1;
+file_var(0, sver);
+file_mem(0, m_pitch, 1024);
+file_mem(0, m_len, 32);
+file_var(0, tg); file_var(0, tslot); file_var(0, tsec);
+file_var(0, accThr); file_var(0, bendR); file_var(0, clkSrc);
+
+@gfx 1000 600
+gfxTime = time_precise();
+sc = min(gfx_w / 1000, gfx_h / 600);
+sc < 0.2 ? ( sc = 0.2; );
+ox = floor((gfx_w - 1000 * sc) / 2);
+oy = floor((gfx_h - 600 * sc) / 2);
+sc != fontSc ? (
+  fontSc = sc;
+  gfx_setfont(1, "Arial", max(7, 11 * sc), 'b');
+  gfx_setfont(2, "Courier New", max(8, 15 * sc), 'b');
+  gfx_setfont(3, "Arial Black", max(10, 24 * sc));
+  gfx_setfont(4, "Arial", max(6, 10 * sc), 'b');
+  gfx_setfont(5, "Arial", max(6, 9 * sc), 'b');
+);
+
+mx = (mouse_x - ox) / sc;
+my = (mouse_y - oy) / sc;
+lmb = ((mouse_cap & 1) ? 1 : 0);
+rmb = ((mouse_cap & 2) ? 1 : 0);
+shift = ((mouse_cap & 8) ? 1 : 0);
+mdown = (lmb && !lastL);
+rdown = (rmb && !lastR);
+wheel = mouse_wheel / 120;
+mouse_wheel = 0;
+
+b = pat * 16;
+plen = m_len[pat];
+grate = (m_trip[pat] ? 6 : 4);
+playing ? (
+  dk = floor(beat_position * grate + 0.000001);
+  dStep = dk - floor(dk / plen) * plen;
+) : ( dStep = curStep; );
+
+// layout
+GX = 64; CW = 56; LY = 66; RH = 6;      // grid x, column width, lane top, row height
+NROWS = LANE_HI - LANE_LO + 1;
+LB = LY + NROWS * RH;                    // lane bottom (288)
+hovS = ((mx >= GX && mx < GX + 16 * CW) ? floor((mx - GX) / CW) : -1);
+
+// ---- number entry ----
+editKind ? (
+  while ((ckey = gfx_getchar()) > 0) (
+    (ckey >= 48 && ckey <= 57 && editLen < 3) ? ( editVal = editVal * 10 + ckey - 48; editLen += 1; );
+    (ckey == 8 && editLen > 0) ? ( editVal = floor(editVal / 10); editLen -= 1; );
+    ckey == 13 ? commitEdit();
+    ckey == 27 ? ( editKind = 0; );
+  );
+  (mdown || rdown) ? ( editKind = 0; mdown = 0; rdown = 0; );
+);
+
+// ---- continue drags ----
+dragKind == 1 ? (   // pitch paint
+  lmb ? (
+    (hovS >= 0 && my >= LY && my < LB) ? setNote(hovS, LANE_HI - floor((my - LY) / RH));
+  ) : ( dragKind = 0; );
+);
+dragKind == 2 ? (   // row paint
+  (lmb || rmb) ? (
+    hovS >= 0 ? (
+      dragRow == 0 ? ( m_state[b + hovS] = dragVal; );
+      dragRow == 1 ? ( m_acc[b + hovS] = dragVal; );
+      dragRow == 2 ? ( m_sld[b + hovS] = dragVal; );
+    );
+  ) : ( dragKind = 0; );
+);
+dragKind == 3 ? (   // readout drag
+  lmb ? (
+    dragAcc += (dragLastY - mouse_y) / sc * 0.12;
+    dragLastY = mouse_y;
+    setVal(dragId, dragAcc);
+    dragAcc = getVal(dragId) + (dragAcc - floor(dragAcc + 0.5));
+  ) : ( dragKind = 0; );
+);
+
+// ================= panel =================
+// brushed silver face
+setcol(188, 190, 193); frect(0, 0, 1000, 600);
+i = 0; loop(60, setcol(180 + (i % 3) * 4, 182 + (i % 3) * 4, 186 + (i % 3) * 4); frect(0, i * 10, 1000, 1); i += 1;);
+setcol(120, 122, 126); sline(0, 0, 999, 0); sline(0, 599, 999, 599); sline(0, 0, 0, 599); sline(999, 0, 999, 599);
+
+// title
+setcol(18, 18, 20); gfx_setfont(3); textAt(16, 10, 300, 30, "TD3 SEQUENCER", -1);
+setcol(255, 90, 20); frect(16, 42, 230, 3);
+setcol(60, 60, 64); gfx_setfont(5); textAt(250, 34, 60, 14, "v1.0", -1);
+
+// pattern buttons
+setcol(40, 40, 44); gfx_setfont(5); textAt(320, 2, 520, 12, "PATTERN", -1);
+i = 0;
+loop(16,
+  bx = 320 + i * 32;
+  button(bx, 14, 28, 24, sprintf(#pb, "%d", i + 1), i == pat) ? selectPattern(i);
+  i += 1;
+);
+button(850, 14, 64, 24, seqRun ? "RUNNING" : "STOPPED", seqRun) ? (
+  seqRun ? ( stopReq = 1; ) : ( seqRun = 1; );
+);
+readout(7, 924, 16, 60, 22, "MIDI CH", sprintf(#rv, "%d", slider1));
+
+// ---- grid window ----
+setcol(14, 14, 16); frect(GX - 52, LY - 6, 16 * CW + 60, LB - LY + 140);
+// lane rows
+r = 0;
+loop(NROWS,
+  n = LANE_HI - r;
+  pc = n % 12;
+  (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10) ? setcol(22, 22, 26) : setcol(34, 34, 40);
+  frect(GX, LY + r * RH, 16 * CW, RH);
+  pc == 0 ? (
+    setcol(70, 70, 78); sline(GX, LY + r * RH + RH, GX + 16 * CW, LY + r * RH + RH);
+    setcol(150, 150, 160); gfx_setfont(5); textAt(GX - 48, LY + r * RH - 2, 44, 10, noteName(n), 1);
+  );
+  r += 1;
+);
+// columns, beat lines, out-of-length shading, playhead
+s = 0;
+loop(16,
+  x = GX + s * CW;
+  s >= plen ? ( setcol(8, 8, 9); frect(x, LY, CW, LB - LY); );
+  (s % (m_trip[pat] ? 3 : 4) == 0) ? setcol(90, 90, 98) : setcol(44, 44, 50);
+  sline(x, LY, x, LB);
+  (playing && seqRun && s == dStep) ? ( setcol(255, 112, 28); frect(x, LY, CW, 2); frect(x, LB - 2, CW, 2); );
+  (s == hovS && my >= LY && my < LB) ? ( setcol(60, 60, 70); frect(x, LY + floor((my - LY) / RH) * RH, CW, RH); );
+  s += 1;
+);
+// notes: blocks, ties as extensions, slides as ramps
+s = 0; lastY = -1;
+loop(16,
+  i = b + s;
+  x = GX + s * CW;
+  n = clampv(m_pitch[i], LANE_LO, LANE_HI);
+  y = LY + (LANE_HI - n) * RH;
+  dim = (s >= plen);
+  m_state[i] == 0 ? (
+    m_acc[i] ? setcol(255, 64, 40) : setcol(255, 140, 36);
+    dim ? setcol(90, 60, 40);
+    frect(x + 3, y, CW - 6, RH);
+    m_acc[i] ? ( setcol(255, 220, 200); frect(x + 3, y, 4, RH); );
+    lastY = y;
+  ) : (
+    m_state[i] == 1 ? (
+      lastY >= 0 ? ( setcol(200, 100, 30); dim ? setcol(80, 50, 30); frect(x - 3, lastY + 1, CW + 3, RH - 2); );
+    ) : ( lastY = -1; );
+  );
+  // slide ramp from the previous note into this one
+  (s > 0 && m_state[i] == 0 && m_sld[i - 1] && m_state[i - 1] == 0) ? (
+    setcol(255, 214, 80);
+    sline(x - 6, LY + (LANE_HI - clampv(m_pitch[i - 1], LANE_LO, LANE_HI)) * RH + RH / 2, x + 6, y + RH / 2);
+  );
+  s += 1;
+);
+
+// lane mouse
+(hovS >= 0 && my >= LY && my < LB && !editKind) ? (
+  mdown ? ( setNote(hovS, LANE_HI - floor((my - LY) / RH)); dragKind = 1; mdown = 0; );
+  rdown ? ( m_state[b + hovS] = 2; dragKind = 2; dragRow = 0; dragVal = 2; rdown = 0; );
+  wheel != 0 ? (
+    m_pitch[b + hovS] = clampv(m_pitch[b + hovS] + wheel * (shift ? 12 : 1), LANE_LO, LANE_HI);
+    m_state[b + hovS] == 2 ? m_state[b + hovS] = 0;
+    wheel = 0;
+  );
+);
+
+// ---- per-step rows: note name, ACC, SLD, TIME ----
+RY = LB + 6;
+setcol(150, 150, 160); gfx_setfont(5);
+textAt(GX - 52, RY, 48, 16, "NOTE", 1);
+textAt(GX - 52, RY + 20, 48, 20, "ACCENT", 1);
+textAt(GX - 52, RY + 44, 48, 20, "SLIDE", 1);
+textAt(GX - 52, RY + 68, 48, 22, "TIME", 1);
+s = 0;
+loop(16,
+  i = b + s;
+  x = GX + s * CW;
+  dim = (s >= plen);
+  isNote = (m_state[i] == 0);
+  // note name
+  isNote ? ( dim ? setcol(110, 80, 50) : setcol(255, 150, 60); ) : setcol(70, 70, 76);
+  gfx_setfont(4); textAt(x, RY, CW, 16, isNote ? noteName(m_pitch[i]) : (m_state[i] == 1 ? "~" : "-"), 0);
+  // accent / slide LEDs
+  r = 1;
+  loop(2,
+    yy = RY + 20 + (r - 1) * 24;
+    on = (r == 1 ? m_acc[i] : m_sld[i]);
+    setcol(34, 34, 40); frect(x + 4, yy, CW - 8, 20);
+    (on && isNote) ? ( r == 1 ? setcol(255, 50, 36) : setcol(255, 206, 60); )
+    : ( on ? setcol(110, 60, 40) : setcol(56, 30, 28); );
+    fcirc(x + CW / 2, yy + 10, 5);
+    (hit(x + 4, yy, CW - 8, 20) && mdown && !editKind) ? (
+      dragKind = 2; dragRow = r; dragVal = !on;
+      r == 1 ? ( m_acc[i] = dragVal; ) : ( m_sld[i] = dragVal; );
+      mdown = 0;
+    );
+    r += 1;
+  );
+  // time: NOTE / TIE / REST
+  yy = RY + 68;
+  m_state[i] == 0 ? setcol(255, 112, 28) : (m_state[i] == 1 ? setcol(196, 120, 50) : setcol(46, 46, 52));
+  dim ? setcol(40, 34, 30);
+  frect(x + 4, yy, CW - 8, 22);
+  setcol(m_state[i] == 2 ? 140 : 16, m_state[i] == 2 ? 140 : 16, m_state[i] == 2 ? 150 : 16);
+  gfx_setfont(1); textAt(x + 4, yy, CW - 8, 22, m_state[i] == 0 ? "NOTE" : (m_state[i] == 1 ? "TIE" : "REST"), 0);
+  (hit(x + 4, yy, CW - 8, 22) && !editKind) ? (
+    mdown ? ( m_state[i] = (m_state[i] + 1) % 3; dragKind = 2; dragRow = 0; dragVal = m_state[i]; mdown = 0; );
+    rdown ? ( m_state[i] = 2; dragKind = 2; dragRow = 0; dragVal = 2; rdown = 0; );
+  );
+  // step number + LED
+  setcol(150, 150, 160); gfx_setfont(5); textAt(x, yy + 26, CW, 10, sprintf(#sn, "%d", s + 1), 0);
+  (playing && seqRun && s == dStep) ? setcol(255, 40, 30) : setcol(70, 20, 18);
+  fcirc(x + CW / 2, yy + 44, 4);
+  s += 1;
+);
+
+// ---- tools row ----
+TY = 470;
+readout(1, 20, TY, 50, 24, "LENGTH", sprintf(#rv, "%d", plen));
+button(80, TY, 70, 24, "TRIPLET", m_trip[pat]) ? ( m_trip[pat] = !m_trip[pat]; );
+setcol(40, 40, 44); gfx_setfont(5); textAt(160, TY - 13, 80, 12, "SHIFT", 0);
+button(160, TY, 38, 24, "<", 0) ? doRotate(-1);
+button(202, TY, 38, 24, ">", 0) ? doRotate(1);
+textAt(250, TY - 13, 80, 12, "TRANSPOSE", 0);
+button(250, TY, 38, 24, "-", 0) ? doTranspose(shift ? -12 : -1);
+button(292, TY, 38, 24, "+", 0) ? doTranspose(shift ? 12 : 1);
+button(342, TY, 52, 24, "COPY", 0) ? doCopy();
+button(398, TY, 52, 24, "PASTE", 0) ? doPaste();
+button(454, TY, 52, 24, "CLEAR", 0) ? doClear();
+button(510, TY, 62, 24, "RANDOM", 0) ? doRandom();
+
+// ---- TD-3 memory (SysEx) ----
+setcol(40, 40, 44); frect(10, 510, 560, 1);
+setcol(18, 18, 20); gfx_setfont(4); textAt(16, 514, 300, 14, "TD-3 MEMORY  (USB MIDI)", -1);
+readout(2, 20, 546, 40, 24, "GROUP", groupName(tg));
+readout(3, 68, 546, 40, 24, "PATT", sprintf(#rv, "%d", tslot + 1));
+button(116, 546, 36, 24, tsec ? "B" : "A", 0) ? ( tsec = !tsec; );
+button(166, 546, 190, 24, sprintf(#bt, "SEND PATTERN %d  >  %s", pat + 1, slotName()), awaiting == 1) ? (
+  queueJob(1); sprintf(#status, "Sending pattern %d to %s...", pat + 1, slotName());
+);
+button(364, 546, 190, 24, sprintf(#bt, "READ %s  >  PATTERN %d", slotName(), pat + 1), awaiting == 2) ? (
+  queueJob(2); sprintf(#status, "Reading %s...", slotName());
+);
+
+// ---- TD-3 settings ----
+setcol(40, 40, 44); frect(590, 510, 400, 1);
+setcol(18, 18, 20); gfx_setfont(4); textAt(596, 514, 300, 14, "TD-3 SETTINGS", -1);
+readout(4, 600, 546, 56, 24, "ACC THRESH", sprintf(#rv, "%d", accThr));
+readout(5, 664, 546, 48, 24, "BEND", sprintf(#rv, "%d", bendR));
+readout(6, 720, 546, 56, 24, "CLOCK",
+  clkSrc == 0 ? "INT" : (clkSrc == 1 ? "DIN" : (clkSrc == 2 ? "USB" : "TRIG")));
+button(786, 546, 64, 24, "SEND", awaiting >= 3 && awaiting <= 5) ? (
+  queueJob(3); queueJob(4); queueJob(5); sprintf(#status, "Sending settings...");
+);
+button(856, 546, 64, 24, "READ", awaiting >= 6) ? (
+  queueJob(6); queueJob(7); sprintf(#status, "Reading settings...");
+);
+(accThr > normVel && accThr <= accVel) ? (
+  setcol(40, 120, 40); gfx_setfont(5); textAt(926, 546, 70, 24, "ACCENTS OK", 0);
+) : (
+  setcol(190, 40, 30); gfx_setfont(5); textAt(926, 540, 70, 18, "CHECK", 0); textAt(926, 554, 70, 18, "VELOCITIES", 0);
+);
+
+// ---- status line ----
+setcol(16, 10, 6); frect(10, 578, 980, 18);
+setcol(255, 140, 60); gfx_setfont(5); textAt(16, 578, 960, 18, #status, -1);
+cfgOut >= 0 ? (
+  setcol(255, 140, 60);
+  textAt(560, 578, 420, 18, sprintf(#cf, "TD-3: MIDI out ch %d, in ch %d, transpose %d", cfgOut + 1, cfgIn + 1, cfgTr), 1);
+);
+
+// ---- number entry box ----
+editKind ? (
+  setcol(255, 112, 28); frect(editX - 2, editY - 2, editW + 4, editH + 4);
+  setcol(16, 10, 6); frect(editX, editY, editW, editH);
+  setcol(255, 200, 120); gfx_setfont(2);
+  textAt(editX, editY, editW, editH, editLen > 0 ? sprintf(#ev, "%d_", editVal) : "_", 0);
+);
+
+lastL = lmb;
+lastR = rmb;

@@ -1,0 +1,649 @@
+desc:BCF2000Controller v1.0 - motor-fader control surface, fader looper and step sequencer for Behringer BCF2000
+//author: PupDiogenes
+//tags: MIDI controller BCF2000 B-Control motor fader looper sequencer sysex BCL
+//
+// What it does
+//   On load it programs the BCF2000 itself (BCL text over SysEx), so the box needs no setup.
+//   The preset goes into the BCF's edit buffer only: nothing stored on the BCF is overwritten.
+//   Then the surface works in three modes, picked with the 4 buttons at the BCF's lower right:
+//
+//   CONTROL    8 faders, 8 encoders and 16 buttons drive this plugin's sliders 2-33. Link any
+//              plugin parameter to them (REAPER: Param > Parameter modulation/MIDI link > Link
+//              from parameter). Automate the sliders and the motors and LED rings follow.
+//   LOOPER     Press REC, then move faders while REAPER plays: each fader you touch records
+//              its moves over the loop, and the motors replay them. Overdub any time.
+//              Top buttons = lane on/off, bottom buttons = clear that lane.
+//   SEQUENCER  8-step note sequencer, synced to REAPER's transport. Fader = pitch (quantized
+//              to a scale), encoder = velocity, top button = gate, bottom button = slide
+//              (overlapping legato notes: TD-3 style). Press RUN, then play REAPER.
+//
+//   The looper and sequencer keep running when you switch mode; the mode only picks what the
+//   surface shows and edits. Switching mode moves all 8 motors to that mode's values.
+//
+// Routing (important)
+//   * Track MIDI input = BCF2000, record-arm on, input monitoring on.
+//   * Track MIDI hardware output = BCF2000. Without this the motors and LEDs cannot follow.
+//   * Sequencer notes leave on the Sequencer Out Channel; BCF feedback leaves on the BCF
+//     channel. Point your synth at the sequencer channel (or use a send from this track).
+//   * Running it in Mackie Control mode will not work: power the BCF up normally (BC mode).
+//
+// BCF CC map (all on the BCF MIDI channel, consumed here, never passed on):
+//   encoders 1-8 = CC 1-8   top buttons = CC 65-72   bottom buttons = CC 73-80
+//   faders 1-8   = CC 81-88   mode buttons (BCL buttons 49-52) = CC 89-92
+//
+// Sources: BCL/SysEx format from Mark van den Berg's "BC MIDI Implementation" and
+// nocarryr/jvconnected bcf_sysex.py: F0 00 20 32 <dev 7F=any> <model 14=BCF2000> 20 <idx msb>
+// <idx lsb> <BCL text> F7, reply command 21 with an error byte. The mode-button numbers
+// (49-52) are the least certain part: if those 4 buttons do nothing, use the on-screen tabs.
+
+slider1:0<0,2,1{Control,Looper,Sequencer}>Mode
+slider2:0<0,127,1>Fader 1
+slider3:0<0,127,1>Fader 2
+slider4:0<0,127,1>Fader 3
+slider5:0<0,127,1>Fader 4
+slider6:0<0,127,1>Fader 5
+slider7:0<0,127,1>Fader 6
+slider8:0<0,127,1>Fader 7
+slider9:0<0,127,1>Fader 8
+slider10:64<0,127,1>Encoder 1
+slider11:64<0,127,1>Encoder 2
+slider12:64<0,127,1>Encoder 3
+slider13:64<0,127,1>Encoder 4
+slider14:64<0,127,1>Encoder 5
+slider15:64<0,127,1>Encoder 6
+slider16:64<0,127,1>Encoder 7
+slider17:64<0,127,1>Encoder 8
+slider18:0<0,1,1{Off,On}>Top Button 1
+slider19:0<0,1,1{Off,On}>Top Button 2
+slider20:0<0,1,1{Off,On}>Top Button 3
+slider21:0<0,1,1{Off,On}>Top Button 4
+slider22:0<0,1,1{Off,On}>Top Button 5
+slider23:0<0,1,1{Off,On}>Top Button 6
+slider24:0<0,1,1{Off,On}>Top Button 7
+slider25:0<0,1,1{Off,On}>Top Button 8
+slider26:0<0,1,1{Off,On}>Bottom Button 1
+slider27:0<0,1,1{Off,On}>Bottom Button 2
+slider28:0<0,1,1{Off,On}>Bottom Button 3
+slider29:0<0,1,1{Off,On}>Bottom Button 4
+slider30:0<0,1,1{Off,On}>Bottom Button 5
+slider31:0<0,1,1{Off,On}>Bottom Button 6
+slider32:0<0,1,1{Off,On}>Bottom Button 7
+slider33:0<0,1,1{Off,On}>Bottom Button 8
+slider34:1<1,16,1>BCF MIDI Channel
+slider35:2<0,3,1{1dot,12dot,bar,spread}>Encoder Ring Style
+slider36:0<0,1,1{Toggle,Momentary}>Button Behaviour (Control mode)
+slider37:2<1,16,1>Sequencer Out Channel
+slider38:48<24,84,1>Sequencer Root Note
+slider39:2<0,7,1{Chromatic,Major,Minor,Dorian,Phrygian,Minor Pentatonic,Major Pentatonic,Blues}>Scale
+slider40:2<1,4,1>Pitch Range (octaves)
+slider41:1<0,3,1{1/8,1/16,1/16 triplet,1/32}>Step Rate
+slider42:8<1,8,1>Steps
+slider43:50<10,95,1>Gate Length (%)
+slider44:2<0,4,1{1,2,4,8,16}>Loop Length (bars)
+slider45:1<0,1,1{Off,On}>MIDI Thru (non-BCF messages)
+slider46:1<0,1,1{Off,On}>Program BCF On Load
+
+in_pin:none
+out_pin:none
+
+@init
+ext_noinit = 1;
+
+m_rx = 0;          // 4096 incoming MIDI
+m_tx = 4096;       // 512 outgoing SysEx
+m_sent = 4700;     // 40 last value sent to each BCF control (-1 = resend)
+m_touch = 4750;    // 40 time a hardware fader last moved (motor keeps off it)
+m_ptouch = 4800;   // 40 time a fader last moved a parameter (looper records it)
+m_spitch = 4850; m_svel = 4860; m_sgate = 4870; m_sslide = 4880;   // 8 steps each
+m_has = 4890; m_en = 4900; m_lastW = 4910;                         // 8 lanes each
+m_scl = 5000;      // 8 scales x 13 (count, degrees)
+m_eofs = 5200; m_ek = 5400; m_ekind = 5600;
+m_lo = 5800; m_hi = 5900;
+m_lane = 8192; LANE = 4096;   // 8 lanes x 4096 points
+
+function sdef(s, n, a, b, c, d, e, f, g) local(p) (
+  p = m_scl + s * 13; p[0] = n;
+  p[1] = a; p[2] = b; p[3] = c; p[4] = d; p[5] = e; p[6] = f; p[7] = g;
+);
+i = 0; loop(12, m_scl[1 + i] = i; i += 1; ); m_scl[0] = 12;
+sdef(1, 7, 0, 2, 4, 5, 7, 9, 11);
+sdef(2, 7, 0, 2, 3, 5, 7, 8, 10);
+sdef(3, 7, 0, 2, 3, 5, 7, 9, 10);
+sdef(4, 7, 0, 1, 3, 5, 7, 8, 10);
+sdef(5, 5, 0, 3, 5, 7, 10, 0, 0);
+sdef(6, 5, 0, 2, 4, 7, 9, 0, 0);
+sdef(7, 6, 0, 3, 5, 6, 7, 10, 0);
+
+function rng(id, lo, hi) ( m_lo[id] = lo; m_hi[id] = hi; );
+rng(34, 1, 16); rng(35, 0, 3); rng(36, 0, 1); rng(37, 1, 16); rng(38, 24, 84);
+rng(39, 0, 7); rng(40, 1, 4); rng(41, 0, 3); rng(42, 1, 8); rng(43, 10, 95);
+rng(44, 0, 4); rng(45, 0, 1); rng(46, 0, 1);
+
+i = 0;
+loop(8,
+  m_spitch[i] = 30 + i * 10; m_svel[i] = 100; m_sgate[i] = 1; m_sslide[i] = 0;
+  m_has[i] = 0; m_en[i] = 1; m_lastW[i] = -1;
+  i += 1;
+);
+i = 0; loop(40, m_sent[i] = -1; m_touch[i] = 0; m_ptouch[i] = 0; i += 1; );
+
+held = -1; holdSlide = 0; prevOut = -1; curStep = -1;
+seqRun = 0; recArm = 0; wasSeqOn = 0; discont = 1;
+bclActive = 0; firstBlock = 1; prevCh = -1; prevRing = -1;
+mode = floor(slider1 + 0.5);
+strcpy(#status, "Ready.");
+
+// ---------------- helpers ----------------
+function clampv(v, lo, hi) ( v < lo ? lo : (v > hi ? hi : v); );
+function setSl(n, v) ( slider(n) = v; sliderchange(2 ^ (n - 1)); );
+function allDirty() local(i) ( i = 0; loop(36, m_sent[i] = -1; i += 1; ); );
+function setMode(m) ( mode = m; setSl(1, m); allDirty(); );
+
+function ccOf(c) ( c < 8 ? 81 + c : (c < 16 ? c - 7 : (c < 32 ? 49 + c : 57 + c)); );
+function ctrlOf(cc) (
+  (cc >= 81 && cc <= 88) ? cc - 81 : ((cc >= 1 && cc <= 8) ? cc + 7 :
+  ((cc >= 65 && cc <= 80) ? cc - 49 : ((cc >= 89 && cc <= 92) ? cc - 57 : -1)));
+);
+
+function qnote(v) local(p, n, nd, d) (
+  p = m_scl + clampv(floor(slider39 + 0.5), 0, 7) * 13;
+  n = p[0];
+  nd = n * clampv(floor(slider40 + 0.5), 1, 4) + 1;
+  d = min(nd - 1, floor(v * nd / 128));
+  clampv(floor(slider38 + 0.5) + 12 * floor(d / n) + p[1 + d % n], 0, 127);
+);
+
+// ---------------- BCL preset (SysEx) ----------------
+function ringName() local(r) (
+  r = floor(slider35 + 0.5);
+  r == 0 ? "1dot" : (r == 1 ? "12dot" : (r == 2 ? "bar" : "spread"));
+);
+
+// writes BCL line i into #ln; returns 0 past the last line
+function bclLine(i) local(j, k, c, n) (
+  c = bcfCh + 1; n = 1;
+  i < 9 ? (
+    i == 0 ? strcpy(#ln, "$rev F1");
+    i == 1 ? strcpy(#ln, "$preset");
+    i == 2 ? strcpy(#ln, "  .name 'BCF2000Controller v1.0  '");
+    i == 3 ? strcpy(#ln, "  .snapshot off");
+    i == 4 ? strcpy(#ln, "  .request off");
+    i == 5 ? strcpy(#ln, "  .egroups 1");
+    i == 6 ? strcpy(#ln, "  .fkeys on");
+    i == 7 ? strcpy(#ln, "  .lock off");
+    i == 8 ? strcpy(#ln, "  .init");
+  ) : (i < 41 ? (
+    j = floor((i - 9) / 4); k = (i - 9) % 4;
+    k == 0 ? sprintf(#ln, "$encoder %d", j + 1);
+    k == 1 ? sprintf(#ln, "  .easypar CC %d %d 0 127 absolute", c, ccOf(8 + j));
+    k == 2 ? strcpy(#ln, "  .showvalue on");
+    k == 3 ? sprintf(#ln, "  .mode %s", ringName());
+  ) : (i < 101 ? (
+    j = floor((i - 41) / 3); k = (i - 41) % 3;
+    k == 0 ? sprintf(#ln, "$button %d", j < 16 ? j + 1 : 33 + j);
+    k == 1 ? sprintf(#ln, "  .easypar CC %d %d 127 0 toggleoff", c, ccOf(16 + j));
+    k == 2 ? strcpy(#ln, "  .showvalue off");
+  ) : (i < 141 ? (
+    j = floor((i - 101) / 5); k = (i - 101) % 5;
+    k == 0 ? sprintf(#ln, "$fader %d", j + 1);
+    k == 1 ? sprintf(#ln, "  .easypar CC %d %d 0 127 absolute", c, ccOf(j));
+    k == 2 ? strcpy(#ln, "  .showvalue on");
+    k == 3 ? strcpy(#ln, "  .motor on");
+    k == 4 ? strcpy(#ln, "  .override move");
+  ) : (i == 141 ? strcpy(#ln, "$end") : (n = 0)))));
+  n;
+);
+
+function pushPreset() (
+  bclActive = 1; bclIdx = 0; bclWait = 0; lastErr = 0;
+  strcpy(#status, "Programming the BCF2000...");
+);
+
+// one BCL line per block; next line on the BCF's reply, or after 40 ms without one
+function runBCL() local(now, n, j) (
+  now = time_precise();
+  bclActive && (!bclWait || now - bclT > 0.04) ? (
+    bclLine(bclIdx) ? (
+      m_tx[0] = 240; m_tx[1] = 0; m_tx[2] = 32; m_tx[3] = 50; m_tx[4] = 127; m_tx[5] = 20; m_tx[6] = 32;
+      m_tx[7] = floor(bclIdx / 128); m_tx[8] = bclIdx % 128;
+      n = strlen(#ln); j = 0;
+      while (j < n && j < 480) ( m_tx[9 + j] = str_getchar(#ln, j) & 127; j += 1; );
+      m_tx[9 + j] = 247;
+      midisend_buf(0, m_tx, 10 + j);
+      bclWait = 1; bclT = now; bclIdx += 1;
+    ) : (
+      bclActive = 0; allDirty();
+      lastErr ? sprintf(#status, "BCF reported error %d on line %d. Check the BCF is in BC mode.", lastErr, errLine)
+              : strcpy(#status, "BCF2000 programmed. Motors and LEDs now follow this plugin.");
+    );
+  );
+);
+
+// ---------------- what each BCF control should show ----------------
+function dispVal(c) local(i, v) (
+  c < 8 ? ( v = (mode == 2 ? m_spitch[c] : slider(2 + c)); )
+  : (c < 16 ? ( i = c - 8; v = (mode == 2 ? m_svel[i] : slider(10 + i)); )
+  : (c < 24 ? (
+    i = c - 16;
+    v = 127 * (mode == 0 ? (slider(18 + i) > 0.5) : (mode == 1 ? m_en[i] : (m_sgate[i] ~ (seqOn && curStep == i))));
+  ) : (c < 32 ? (
+    i = c - 24;
+    v = 127 * (mode == 0 ? (slider(26 + i) > 0.5) : (mode == 1 ? m_has[i] : m_sslide[i]));
+  ) : (c < 35 ? ( v = 127 * (mode == c - 32); )
+  : ( v = 127 * (mode == 1 ? recArm : (mode == 2 ? seqRun : 0)); )))));
+  floor(v + 0.5);
+);
+
+// a control moved: from the BCF (hw = 1) or from the mouse (hw = 0)
+function onCtrl(c, v, hw) local(i, press, now) (
+  now = time_precise();
+  press = (v > 0);
+  c < 8 ? (
+    hw ? ( m_touch[c] = now; m_sent[c] = v; );
+    mode == 2 ? ( m_spitch[c] = v; ) : ( setSl(2 + c, v); m_ptouch[c] = now; );
+  ) : (c < 16 ? (
+    i = c - 8;
+    hw ? ( m_sent[c] = v; );
+    mode == 2 ? ( m_svel[i] = v; ) : ( setSl(10 + i, v); );
+  ) : (c < 32 ? (
+    i = c - 16;
+    hw ? ( m_sent[c] = -1; );
+    mode == 0 ? (
+      btnMom ? ( setSl(18 + i, press); )
+             : ( press ? ( setSl(18 + i, slider(18 + i) > 0.5 ? 0 : 1); ); );
+    ) : (press ? (
+      mode == 1 ? (
+        i < 8 ? ( m_en[i] = 1 - m_en[i]; ) : ( m_has[i - 8] = 0; m_lastW[i - 8] = -1; );
+      ) : (
+        i < 8 ? ( m_sgate[i] = 1 - m_sgate[i]; ) : ( m_sslide[i - 8] = 1 - m_sslide[i - 8]; );
+      );
+    ));
+  ) : (
+    i = c - 32;
+    hw ? ( m_sent[c] = -1; );
+    press ? (
+      i < 3 ? ( setMode(i); )
+      : ( mode == 1 ? ( recArm = 1 - recArm; ) : (mode == 2 ? ( seqRun = 1 - seqRun; )); );
+    );
+  )));
+);
+
+// ---------------- sequencer ----------------
+function noteOff(o) ( held >= 0 ? ( midisend(o, 128 + outCh, held, 0); held = -1; ); );
+
+function fireEvent(e) local(o, k, s, n) (
+  o = m_eofs[e]; k = m_ek[e];
+  m_ekind[e] == 0 ? (
+    s = k - floor(k / steps) * steps;
+    curStep = s;
+    m_sgate[s] ? (
+      n = qnote(m_spitch[s]);
+      n != held ? (
+        midisend(o, 144 + outCh, n, max(1, m_svel[s]));
+        held >= 0 ? midisend(o, 128 + outCh, held, 0);   // after the new note: legato slide
+        held = n;
+      );
+      holdSlide = m_sslide[s];
+    ) : ( noteOff(o); holdSlide = 0; );
+  ) : (
+    !holdSlide ? noteOff(o);
+  );
+);
+
+function clearLanes() local(i) ( i = 0; loop(8, m_has[i] = 0; m_lastW[i] = -1; i += 1; ); );
+
+@slider
+nm = floor(slider1 + 0.5);
+nm != mode ? ( mode = nm; allDirty(); );
+
+@block
+bcfCh = clampv(floor(slider34 + 0.5) - 1, 0, 15);
+outCh = clampv(floor(slider37 + 0.5) - 1, 0, 15);
+btnMom = (slider36 > 0.5);
+thru = (slider45 > 0.5);
+steps = clampv(floor(slider42 + 0.5), 1, 8);
+gateF = clampv(slider43 / 100, 0.1, 0.95);
+rs = floor(slider41 + 0.5);
+rate = (rs == 0 ? 2 : (rs == 1 ? 4 : (rs == 2 ? 6 : 8)));
+playing = ((play_state & 1) ? 1 : 0);
+nm = floor(slider1 + 0.5); nm != mode ? ( mode = nm; allDirty(); );
+ring = floor(slider35 + 0.5);
+
+// (re)program the BCF on load, and when its channel or ring style changes
+firstBlock ? ( firstBlock = 0; slider46 > 0.5 ? pushPreset(); prevCh = bcfCh; prevRing = ring; );
+(bcfCh != prevCh || ring != prevRing) ? ( prevCh = bcfCh; prevRing = ring; pushPreset(); );
+pushReq ? ( pushReq = 0; pushPreset(); );
+runBCL();
+
+outCh != prevOut ? ( (prevOut >= 0 && held >= 0) ? ( midisend(0, 128 + prevOut, held, 0); held = -1; ); prevOut = outCh; );
+
+// ---- sequencer: schedule step starts and gate ends inside this block ----
+seqOn = (seqRun && playing);
+(seqOn && !wasSeqOn) ? ( discont = 1; );
+(!seqOn && wasSeqOn) ? ( noteOff(0); curStep = -1; );
+wasSeqOn = seqOn;
+rate != prevRate ? ( prevRate = rate; discont = 1; );
+nE = 0;
+seqOn ? (
+  bps = tempo / (60 * srate);
+  startB = beat_position;
+  (discont || abs(startB - expectB) > 0.05) ? (
+    discont = 0;
+    noteOff(0);
+    kf = floor(startB * rate + 0.000001);
+    lastS = kf - 1 + (abs(startB * rate - kf) > 0.000001 ? 1 : 0);   // mid-step: wait for the next
+    lastG = lastS;
+  );
+  endB = startB + samplesblock * bps;
+  k = floor(startB * rate) - 1;
+  while (k <= endB * rate + 1 && nE < 120) (
+    tS = k / rate;
+    (k > lastS && tS >= startB - 0.0000001 && tS < endB) ? (
+      m_eofs[nE] = clampv(floor((tS - startB) / bps), 0, samplesblock - 1); m_ek[nE] = k; m_ekind[nE] = 0;
+      nE += 1; lastS = k;
+    );
+    tG = (k + gateF) / rate;
+    (k > lastG && k <= lastS && tG >= startB - 0.0000001 && tG < endB) ? (
+      m_eofs[nE] = clampv(floor((tG - startB) / bps), 0, samplesblock - 1); m_ek[nE] = k; m_ekind[nE] = 1;
+      nE += 1; lastG = k;
+    );
+    k += 1;
+  );
+  expectB = endB;
+);
+
+// ---- incoming MIDI, merged with sequencer events in offset order ----
+ei = 0;
+while ((rl = midirecv_buf(ofs, m_rx, 4096)) > 0) (
+  while (ei < nE && m_eofs[ei] <= ofs) ( fireEvent(ei); ei += 1; );
+  consumed = 0;
+  m_rx[0] == 240 ? (
+    (rl >= 10 && m_rx[1] == 0 && m_rx[2] == 32 && m_rx[3] == 50 && m_rx[5] == 20) ? (
+      consumed = 1;   // BCF SysEx is never passed on
+      m_rx[6] == 33 ? (
+        bclWait = 0;
+        m_rx[9] > 0 ? ( lastErr = m_rx[9]; errLine = m_rx[7] * 128 + m_rx[8]; );
+      );
+    );
+  ) : (
+    (rl == 3 && m_rx[0] == 176 + bcfCh) ? (
+      c = ctrlOf(m_rx[1]);
+      c >= 0 ? ( consumed = 1; onCtrl(c, m_rx[2], 1); );
+    );
+  );
+  (!consumed && thru) ? midisend_buf(ofs, m_rx, rl);
+);
+while (ei < nE) ( fireEvent(ei); ei += 1; );
+
+// ---- fader looper ----
+bi = clampv(floor(slider44 + 0.5), 0, 4);
+loopB = (2 ^ bi) * max(1, ts_num);
+res = min(32, floor(LANE / loopB));
+nPts = floor(loopB * res);
+loopPos = -1;
+playing ? (
+  now = time_precise();
+  lp = beat_position - floor(beat_position / loopB) * loopB;
+  loopPos = clampv(floor(lp * res), 0, nPts - 1);
+  i = 0;
+  loop(8,
+    base = m_lane + i * LANE;
+    touched = (now - m_ptouch[i] < 0.25);
+    (recArm && touched) ? (
+      v = slider(2 + i);
+      !m_has[i] ? (
+        j = 0; loop(nPts, base[j] = v; j += 1; );
+        m_has[i] = 1; m_en[i] = 1;
+      ) : (
+        d = (m_lastW[i] >= 0 ? (loopPos - m_lastW[i] + nPts) % nPts : 0);
+        d > 0 && d < res * 2 ? (
+          j = m_lastW[i];
+          loop(d, j = (j + 1) % nPts; base[j] = v; );
+        ) : ( base[loopPos] = v; );
+      );
+      m_lastW[i] = loopPos;
+    ) : (
+      m_lastW[i] = -1;
+      (m_en[i] && m_has[i] && !touched) ? (
+        v = base[loopPos];
+        v != slider(2 + i) ? setSl(2 + i, v);
+      );
+    );
+    i += 1;
+  );
+);
+
+// ---- feedback to the BCF: motors, rings, button LEDs (last in the block) ----
+!bclActive ? (
+  now = time_precise();
+  c = 0;
+  while (c < 36) (
+    v = dispVal(c);
+    (v != m_sent[c] && !(c < 8 && now - m_touch[c] < 0.3)) ? (
+      midisend(samplesblock - 1, 176 + bcfCh, ccOf(c), v);
+      m_sent[c] = v;
+    );
+    c += 1;
+  );
+);
+
+@serialize
+sver = 1;
+file_var(0, sver);
+file_mem(0, m_spitch, 40);
+file_mem(0, m_has, 20);
+file_var(0, seqRun);
+file_mem(0, m_lane, 8 * LANE);
+
+@gfx 1000 600
+sc = min(gfx_w / 1000, gfx_h / 600);
+sc < 0.2 ? ( sc = 0.2; );
+ox = floor((gfx_w - 1000 * sc) / 2);
+oy = floor((gfx_h - 600 * sc) / 2);
+mx = (mouse_x - ox) / sc; my = (mouse_y - oy) / sc;
+lb = mouse_cap & 1;
+mdown = (lb && !lastLb); mup = (!lb && lastLb); lastLb = lb;
+wheel = mouse_wheel / 120; mouse_wheel = 0;
+gfx_setfont(1, "Arial", max(8, 14 * sc), 'b');
+gfx_setfont(2, "Arial", max(9, 22 * sc), 'b');
+gfx_setfont(3, "Arial", max(7, 11 * sc));
+
+function setcol(r, g, b) ( gfx_r = r / 255; gfx_g = g / 255; gfx_b = b / 255; gfx_a = 1; );
+function frect(x, y, w, h) ( gfx_rect(ox + x * sc, oy + y * sc, max(1, w * sc), max(1, h * sc)); );
+function sline(x1, y1, x2, y2) ( gfx_line(ox + x1 * sc, oy + y1 * sc, ox + x2 * sc, oy + y2 * sc, 1); );
+function fcirc(x, y, r) ( gfx_circle(ox + x * sc, oy + y * sc, max(1, r * sc), 1, 1); );
+function textAt(x, y, w, h, s, align) local(tw, th) (
+  gfx_measurestr(s, tw, th);
+  gfx_x = (align == 0 ? ox + (x + w / 2) * sc - tw / 2 : (align < 0 ? ox + x * sc : ox + (x + w) * sc - tw));
+  gfx_y = oy + (y + h / 2) * sc - th / 2;
+  gfx_drawstr(s);
+);
+function hit(x, y, w, h) ( mx >= x && mx < x + w && my >= y && my < y + h; );
+
+function noteName(n) local(pc) (
+  pc = n % 12;
+  sprintf(#nn, "%s%d",
+    pc == 0 ? "C" : (pc == 1 ? "C#" : (pc == 2 ? "D" : (pc == 3 ? "D#" : (pc == 4 ? "E" : (pc == 5 ? "F" :
+    (pc == 6 ? "F#" : (pc == 7 ? "G" : (pc == 8 ? "G#" : (pc == 9 ? "A" : (pc == 10 ? "A#" : "B")))))))))),
+    floor(n / 12) - 1);
+  #nn;
+);
+
+function valText(id) local(v) (
+  v = floor(slider(id) + 0.5);
+  id == 35 ? strcpy(#vt, ringName())
+  : (id == 36 ? strcpy(#vt, v ? "Momentary" : "Toggle")
+  : (id == 38 ? strcpy(#vt, noteName(v))
+  : (id == 39 ? strcpy(#vt, v == 0 ? "Chromatic" : (v == 1 ? "Major" : (v == 2 ? "Minor" : (v == 3 ? "Dorian" :
+                 (v == 4 ? "Phrygian" : (v == 5 ? "Min Penta" : (v == 6 ? "Maj Penta" : "Blues")))))))
+  : (id == 40 ? sprintf(#vt, "%d oct", v)
+  : (id == 41 ? strcpy(#vt, v == 0 ? "1/8" : (v == 1 ? "1/16" : (v == 2 ? "1/16 T" : "1/32")))
+  : (id == 43 ? sprintf(#vt, "%d%%", v)
+  : (id == 44 ? sprintf(#vt, "%d bar%s", 2 ^ v, v ? "s" : "")
+  : (id == 45 || id == 46 ? strcpy(#vt, v ? "On" : "Off")
+  : sprintf(#vt, "%d", v)))))))));
+  #vt;
+);
+
+function setVal(id, v) ( setSl(id, clampv(floor(v + 0.5), m_lo[id], m_hi[id])); );
+
+// dark LED readout; wheel or vertical drag changes it
+function readout(id, x, y, w, h, label) local(over) (
+  over = hit(x, y, w, h);
+  setcol(150, 154, 160); gfx_setfont(3); textAt(x, y - 13, w, 12, label, -1);
+  setcol(18, 18, 20); frect(x, y, w, h);
+  over ? setcol(255, 90, 70) : setcol(235, 45, 35);
+  gfx_setfont(1); textAt(x, y, w, h, valText(id), 0);
+  over ? (
+    mdown ? ( dragKind = 3; dragId = id; dragY = my; dragV = slider(id); mdown = 0; );
+    wheel != 0 ? ( setVal(id, slider(id) + wheel); wheel = 0; );
+  );
+);
+
+// returns 1 on press; lit = red LED style
+function pad(x, y, w, h, s, lit) local(over) (
+  over = hit(x, y, w, h);
+  lit ? setcol(230, 40, 32) : (over ? setcol(96, 100, 108) : setcol(74, 77, 84));
+  frect(x, y, w, h);
+  setcol(30, 31, 34); sline(x, y + h, x + w, y + h); sline(x + w, y, x + w, y + h);
+  lit ? setcol(255, 235, 230) : setcol(200, 204, 210);
+  gfx_setfont(3); textAt(x, y, w, h, s, 0);
+  (over && mdown) ? ( mdown = 0; 1; ) : 0;
+);
+
+function ringLeds(cx, cy, v, st) local(k, a, lit, idx, px, py) (
+  idx = floor(v / 127 * 11 + 0.5);
+  k = 0;
+  loop(12,
+    a = (225 - k * 270 / 11) * $pi / 180;
+    px = cx + 30 * cos(a); py = cy - 30 * sin(a);
+    lit = (st == 2 ? k <= idx : (st == 3 ? abs(k - 5.5) <= v / 127 * 6 : k == idx));
+    lit ? setcol(255, 46, 34) : setcol(70, 24, 22);
+    fcirc(px, py, 3.6);
+    k += 1;
+  );
+);
+
+// background
+setcol(38, 40, 44); gfx_rect(0, 0, gfx_w, gfx_h);
+setcol(50, 52, 57); frect(0, 0, 1000, 600);
+setcol(30, 31, 34); frect(0, 0, 1000, 52);
+setcol(220, 224, 230); gfx_setfont(2); textAt(20, 0, 300, 52, "BCF2000 CONTROLLER", -1);
+setcol(235, 45, 35); gfx_setfont(3); textAt(250, 0, 60, 52, "v1.0", -1);
+
+// mode tabs
+t = 0;
+loop(3,
+  pad(380 + t * 130, 12, 122, 28, t == 0 ? "CONTROL" : (t == 1 ? "LOOPER" : "SEQUENCER"), mode == t) ? setMode(t);
+  t += 1;
+);
+pad(800, 12, 180, 28, bclActive ? "PROGRAMMING..." : "PROGRAM BCF2000", bclActive) ? ( pushReq = 1; );
+
+// channel strips
+i = 0;
+loop(8,
+  x0 = 30 + i * 100;
+  (mode == 2 && seqOn && curStep == i) ? setcol(72, 66, 66) : setcol(60, 62, 68);
+  frect(x0 + 4, 62, 92, 490);
+  (mode == 2 && i >= steps) ? ( setcol(44, 45, 49); frect(x0 + 4, 62, 92, 490); );
+
+  // encoder + ring
+  ev = (mode == 2 ? m_svel[i] : slider(10 + i));
+  ringLeds(x0 + 50, 108, ev, ring);
+  setcol(26, 27, 30); fcirc(x0 + 50, 108, 20);
+  setcol(110, 114, 120); fcirc(x0 + 50, 108, 17);
+  setcol(230, 232, 236); gfx_setfont(3);
+  sprintf(#s, "%d", ev); textAt(x0 + 30, 98, 40, 20, #s, 0);
+  setcol(150, 154, 160); textAt(x0, 140, 100, 12, mode == 2 ? "VELOCITY" : sprintf(#s2, "ENC %d", i + 1), 0);
+  (mdown && hit(x0 + 18, 76, 64, 64)) ? ( dragKind = 2; dragId = i; dragY = my; dragV = ev; mdown = 0; );
+  (wheel != 0 && hit(x0 + 18, 76, 64, 64)) ? ( onCtrl(8 + i, clampv(ev + wheel, 0, 127), 0); wheel = 0; );
+
+  // buttons
+  b1 = (mode == 0 ? slider(18 + i) > 0.5 : (mode == 1 ? m_en[i] : m_sgate[i]));
+  b2 = (mode == 0 ? slider(26 + i) > 0.5 : (mode == 1 ? m_has[i] : m_sslide[i]));
+  pad(x0 + 18, 160, 64, 26, mode == 0 ? "" : (mode == 1 ? "LANE" : "GATE"), b1) ? ( onCtrl(16 + i, 127, 0); btnHeld = 16 + i; );
+  pad(x0 + 18, 194, 64, 26, mode == 0 ? "" : (mode == 1 ? "CLEAR" : "SLIDE"), b2) ? ( onCtrl(24 + i, 127, 0); btnHeld = 24 + i; );
+
+  // fader
+  fv = (mode == 2 ? m_spitch[i] : slider(2 + i));
+  setcol(22, 23, 26); frect(x0 + 47, 246, 6, 228);
+  setcol(80, 84, 90);
+  k = 0; loop(11, sline(x0 + 30, 250 + k * 22, x0 + 40, 250 + k * 22); k += 1; );
+  fy = 470 - fv / 127 * 220;
+  setcol(28, 29, 32); frect(x0 + 27, fy - 10, 46, 24);
+  setcol(196, 200, 206); frect(x0 + 26, fy - 12, 46, 24);
+  setcol(40, 40, 44); sline(x0 + 28, fy, x0 + 70, fy);
+  (mdown && hit(x0 + 20, 238, 60, 244)) ? ( dragKind = 1; dragId = i; mdown = 0; );
+  (wheel != 0 && hit(x0 + 20, 238, 60, 244)) ? ( onCtrl(i, clampv(fv + wheel, 0, 127), 0); wheel = 0; );
+  setcol(230, 232, 236); gfx_setfont(1);
+  mode == 2 ? textAt(x0, 482, 100, 18, noteName(qnote(fv)), 0)
+            : ( sprintf(#s, "%d", fv); textAt(x0, 482, 100, 18, #s, 0); );
+
+  // looper lane graph
+  mode == 1 ? (
+    setcol(24, 25, 28); frect(x0 + 10, 508, 80, 36);
+    m_has[i] ? (
+      m_en[i] ? setcol(235, 45, 35) : setcol(110, 60, 56);
+      k = 0;
+      loop(80,
+        v = m_lane[i * LANE + floor(k / 80 * nPts)];
+        frect(x0 + 10 + k, 544 - v / 127 * 34, 1, 2);
+        k += 1;
+      );
+    );
+    loopPos >= 0 ? ( setcol(230, 232, 236); px = x0 + 10 + loopPos / nPts * 80; sline(px, 508, px, 544); );
+  );
+  mode == 2 ? ( setcol(150, 154, 160); gfx_setfont(3); sprintf(#s, "STEP %d", i + 1); textAt(x0, 520, 100, 14, #s, 0); );
+  mode == 0 ? ( setcol(150, 154, 160); gfx_setfont(3); sprintf(#s, "FADER %d", i + 1); textAt(x0, 520, 100, 14, #s, 0); );
+  i += 1;
+);
+
+// right panel: mirror of the 4 mode buttons, then settings
+setcol(44, 46, 50); frect(845, 62, 145, 490);
+pad(855, 72, 125, 28, "CONTROL", mode == 0) ? setMode(0);
+pad(855, 106, 125, 28, "LOOPER", mode == 1) ? setMode(1);
+pad(855, 140, 125, 28, "SEQUENCER", mode == 2) ? setMode(2);
+pad(855, 174, 125, 28, mode == 1 ? "REC" : (mode == 2 ? "RUN" : "-"), mode == 1 ? recArm : (mode == 2 ? seqRun : 0)) ? (
+  mode == 1 ? ( recArm = 1 - recArm; ) : (mode == 2 ? ( seqRun = 1 - seqRun; ));
+);
+mode == 0 ? (
+  readout(34, 855, 240, 125, 24, "BCF MIDI CHANNEL");
+  readout(35, 855, 290, 125, 24, "RING STYLE");
+  readout(36, 855, 340, 125, 24, "BUTTONS");
+  readout(45, 855, 390, 125, 24, "MIDI THRU");
+  readout(46, 855, 440, 125, 24, "PROGRAM ON LOAD");
+);
+mode == 1 ? (
+  readout(44, 855, 240, 125, 24, "LOOP LENGTH");
+  pad(855, 290, 125, 26, "CLEAR ALL", 0) ? clearLanes();
+  setcol(150, 154, 160); gfx_setfont(3);
+  textAt(855, 340, 125, 14, "REC + play REAPER,", -1);
+  textAt(855, 356, 125, 14, "then move faders.", -1);
+);
+mode == 2 ? (
+  readout(37, 855, 225, 125, 22, "OUT CHANNEL");
+  readout(38, 855, 265, 125, 22, "ROOT");
+  readout(39, 855, 305, 125, 22, "SCALE");
+  readout(40, 855, 345, 125, 22, "RANGE");
+  readout(41, 855, 385, 125, 22, "RATE");
+  readout(42, 855, 425, 125, 22, "STEPS");
+  readout(43, 855, 465, 125, 22, "GATE");
+);
+
+// drags
+lb ? (
+  dragKind == 1 ? ( v = clampv(floor((470 - my) / 220 * 127 + 0.5), 0, 127);
+                    v != (mode == 2 ? m_spitch[dragId] : slider(2 + dragId)) ? onCtrl(dragId, v, 0); );
+  dragKind == 2 ? ( v = clampv(floor(dragV + (dragY - my) * 0.8 + 0.5), 0, 127); onCtrl(8 + dragId, v, 0); );
+  dragKind == 3 ? ( setVal(dragId, dragV + (dragY - my) / 8); );
+) : (
+  dragKind = 0;
+  btnHeld > 0 ? ( onCtrl(btnHeld, 0, 0); btnHeld = 0; );
+);
+
+// status line
+setcol(30, 31, 34); frect(0, 560, 1000, 40);
+setcol(200, 204, 210); gfx_setfont(3);
+textAt(20, 560, 700, 40, #status, -1);
+sprintf(#s, "%s%s", playing ? "PLAYING" : "STOPPED", (mode == 1 && recArm) ? "  REC" : "");
+textAt(700, 560, 280, 40, #s, 1);
