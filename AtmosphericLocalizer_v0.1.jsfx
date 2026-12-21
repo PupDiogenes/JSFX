@@ -1,0 +1,206 @@
+desc:Atmospheric Localizer v0.1
+//tags: spatial stereo distance delay localization
+//author: Scott (design), v0.1
+//
+// 2D sound-stage placement. Top-down view, listener at the origin facing +Y.
+// Stereo input: L and R become two sub-sources spread perpendicular to the
+// listener->source line (width in cm). Each sub-source reaches two ear points
+// (ear spacing in cm), giving 4 propagation paths, each with its own
+// distance-dependent gain and sample-accurate (integer) delay.
+//
+// Extensibility: everything about one source->ear path is computed in
+// path_calc(). Future features plug in there (spectral damping = per-path
+// filter coefs, height = add z, early reflections = extra image-source paths,
+// multi-input = more sub-sources).
+//
+// Drag the source in the window. Mouse wheel zooms.
+
+slider1:300<-2000,2000,1>Source X (cm, + = right)
+slider2:300<-2000,2000,1>Source Y (cm, + = front)
+slider3:100<0,1000,1>Stereo width (cm)
+slider4:1<0,1,1{Off,On}>Distance gain
+slider5:6<0,12,0.1>Rolloff (dB per doubling)
+slider6:100<10,1000,1>Reference distance (cm, 0 dB)
+slider7:0<0,1,1{Relative to reference,Absolute}>Delay mode
+slider8:20<-20,40,0.1>Air temperature (C)
+slider9:17<0,30,0.1>Ear spacing (cm)
+slider10:15<1,100,1>Move crossfade (ms)
+slider11:0<-24,24,0.1>Output trim (dB)
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+NPATH = 4;
+MAXGAIN = 3.981;        // +12 dB cap for sources inside the reference distance
+// Buffer: 35 m at the slowest speed of sound (-20 C ~ 319 m/s) is ~0.11 s.
+N = ceil(0.12 * srate) + 16;
+bufL = 0;
+bufR = N;
+p_cur = 2*N;            // current integer delay per path
+p_nxt = p_cur + 8;      // delay being faded to
+p_f   = p_nxt + 8;      // crossfade position 0..1
+p_act = p_f   + 8;      // crossfade active flag
+p_g   = p_act + 8;      // smoothed gain
+p_gt  = p_g   + 8;      // target gain
+p_dt  = p_gt  + 8;      // target delay (samples)
+p_r   = p_dt  + 8;      // path distance (cm), for display
+src_x = p_r + 8; src_y = src_x + 2;
+ear_x = src_y + 2;
+memset(0, 0, p_r + 32);
+w = 0;
+gk = 1 - exp(-1 / (0.005 * srate));   // 5 ms gain smoothing
+view_cm == 0 ? (view_cm = 1000;);
+
+// ---- one source->ear path: distance -> gain and delay ----
+function path_calc(p, sx, sy, ex, ey) local(dx, dy, r, g, re, d)
+(
+  dx = sx - ex; dy = sy - ey;
+  r = sqrt(dx*dx + dy*dy);
+  p_r[p] = r;
+  gain_on ? (
+    g = (ref_cm / max(r, 1)) ^ (rolloff / 6.0206);
+    g = min(g, MAXGAIN);
+  ) : (g = 1;);
+  p_gt[p] = g * 0.5 * trim;           // 0.5: L+R sum to unity for mono content
+  re = delay_mode ? r : max(0, r - ref_cm);
+  d = floor(re * spc + 0.5);
+  p_dt[p] = min(d, N - 2);
+);
+
+function update_geom() local(dist, px, py, hw, s, e)
+(
+  x_cm = slider1; y_cm = slider2; width_cm = slider3;
+  gain_on = slider4; rolloff = slider5; ref_cm = slider6;
+  delay_mode = slider7; temp_c = slider8; ear_cm = slider9;
+  trim = 10 ^ (slider11 / 20);
+  c = 331.3 * sqrt(1 + temp_c / 273.15);   // m/s
+  spc = srate / (c * 100);                 // samples per cm
+  finc = 1 / max(1, slider10 * 0.001 * srate);
+
+  dist = sqrt(x_cm*x_cm + y_cm*y_cm);
+  dist > 0.001 ? (px = y_cm / dist; py = -x_cm / dist;) : (px = 1; py = 0;);
+  hw = width_cm * 0.5;
+  src_x[0] = x_cm - px*hw; src_y[0] = y_cm - py*hw;   // L sub-source
+  src_x[1] = x_cm + px*hw; src_y[1] = y_cm + py*hw;   // R sub-source
+  ear_x[0] = -ear_cm * 0.5; ear_x[1] = ear_cm * 0.5;  // ears on the x axis
+
+  s = 0;
+  loop(2,
+    e = 0;
+    loop(2,
+      path_calc(s*2 + e, src_x[s], src_y[s], ear_x[e], 0);
+      e += 1;
+    );
+    s += 1;
+  );
+);
+
+update_geom();
+i = 0;
+loop(NPATH, p_cur[i] = p_dt[i]; p_g[i] = p_gt[i]; p_act[i] = 0; i += 1;);
+
+@slider
+update_geom();
+
+@sample
+bufL[w] = spl0;
+bufR[w] = spl1;
+o0 = 0; o1 = 0;
+p = 0;
+loop(NPATH,
+  base = p < 2 ? bufL : bufR;
+  i = w - p_cur[p]; i < 0 ? (i += N;);
+  v = base[i];
+  p_act[p] ? (
+    i = w - p_nxt[p]; i < 0 ? (i += N;);
+    v += (base[i] - v) * p_f[p];
+    p_f[p] += finc;
+    p_f[p] >= 1 ? (p_cur[p] = p_nxt[p]; p_act[p] = 0;);
+  ) : (
+    p_cur[p] != p_dt[p] ? (p_nxt[p] = p_dt[p]; p_f[p] = 0; p_act[p] = 1;);
+  );
+  p_g[p] += (p_gt[p] - p_g[p]) * gk;
+  v *= p_g[p];
+  (p & 1) ? (o1 += v;) : (o0 += v;);
+  p += 1;
+);
+w += 1; w >= N ? (w = 0;);
+spl0 = o0;
+spl1 = o1;
+
+@gfx 480 520
+cx = gfx_w * 0.5;
+cy = gfx_h * 0.5;
+sc = min(gfx_w, gfx_h) * 0.5 / view_cm;   // pixels per cm
+
+// mouse: drag source, wheel zoom
+mouse_cap & 1 ? (
+  slider1 = max(-2000, min(2000, floor((mouse_x - cx) / sc + 0.5)));
+  slider2 = max(-2000, min(2000, floor((cy - mouse_y) / sc + 0.5)));
+  update_geom();
+  slider_automate(slider1);
+  slider_automate(slider2);
+);
+mouse_wheel != 0 ? (
+  view_cm *= mouse_wheel > 0 ? 0.8 : 1.25;
+  view_cm = max(100, min(2000, view_cm));
+  mouse_wheel = 0;
+);
+
+// background
+gfx_set(0.08, 0.09, 0.11, 1);
+gfx_rect(0, 0, gfx_w, gfx_h);
+
+// grid
+step = view_cm <= 400 ? 50 : (view_cm <= 1200 ? 100 : 500);
+n = floor(2000 / step);
+k = -n;
+gfx_set(0.18, 0.2, 0.24, 1);
+loop(2*n + 1,
+  gx = cx + k*step*sc; gy = cy - k*step*sc;
+  gfx_line(gx, 0, gx, gfx_h);
+  gfx_line(0, gy, gfx_w, gy);
+  k += 1;
+);
+gfx_set(0.3, 0.33, 0.38, 1);
+gfx_line(cx, 0, cx, gfx_h);
+gfx_line(0, cy, gfx_w, cy);
+
+// reference distance ring
+gfx_set(0.25, 0.5, 0.35, 1);
+gfx_circle(cx, cy, ref_cm * sc, 0, 1);
+
+// listener: head + ears + nose (facing up = +Y)
+hr = max(4, ear_cm * 0.5 * sc);
+gfx_set(0.8, 0.8, 0.85, 1);
+gfx_circle(cx, cy, hr, 0, 1);
+gfx_triangle(cx - hr*0.4, cy - hr, cx + hr*0.4, cy - hr, cx, cy - hr - 6);
+gfx_circle(cx + ear_x[0]*sc, cy, 2, 1, 1);
+gfx_circle(cx + ear_x[1]*sc, cy, 2, 1, 1);
+
+// sources
+lx = cx + src_x[0]*sc; ly = cy - src_y[0]*sc;
+rx = cx + src_x[1]*sc; ry = cy - src_y[1]*sc;
+gfx_set(0.6, 0.6, 0.6, 1);
+gfx_line(lx, ly, rx, ry, 1);
+gfx_set(0.35, 0.65, 1, 1);  gfx_circle(lx, ly, 5, 1, 1);
+gfx_set(1, 0.6, 0.25, 1);   gfx_circle(rx, ry, 5, 1, 1);
+gfx_set(1, 1, 1, 1);        gfx_circle(cx + x_cm*sc, cy - y_cm*sc, 3, 1, 1);
+
+// readout
+gfx_set(0.9, 0.9, 0.9, 1);
+gfx_x = 6; gfx_y = 6;
+sprintf(#t, "View +/-%d cm   c = %.1f m/s", view_cm, c);
+gfx_drawstr(#t);
+p = 0;
+loop(NPATH,
+  gfx_x = 6; gfx_y += gfx_texth + 2;
+  sprintf(#t, "%s src > %s ear: %.0f cm  %.1f dB  %.2f ms",
+    p < 2 ? "L" : "R", (p & 1) ? "R" : "L",
+    p_r[p], 20*log10(max(p_gt[p] * 2 / trim, 0.000001)), p_dt[p] / srate * 1000);
+  gfx_drawstr(#t);
+  p += 1;
+);
