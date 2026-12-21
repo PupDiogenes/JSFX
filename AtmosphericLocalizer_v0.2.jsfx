@@ -1,0 +1,546 @@
+desc:Atmospheric Localizer v0.2
+//tags: spatial stereo distance delay localization room reverb SDN
+//author: Scott (design), v0.2
+//
+// 2D sound-stage placement plus a draggable convex room.
+// Listener at the origin facing +Y. Stereo input: L and R become two
+// sub-sources spread perpendicular to the listener->source line (width, cm).
+// Direct sound: 4 paths (2 sub-sources x 2 ears), each with distance gain and
+// sample-accurate integer delay (as v0.1).
+//
+// Room: Scattering Delay Network (De Sena et al. 2015, arXiv:1502.05751).
+// One node per wall at the first-order reflection point. Source->node,
+// node->ear and node<->node delay lines; isotropic scattering at each node;
+// wall absorption (frequency-independent) plus a one-pole HF damping filter.
+// First-order reflections are exact in delay and 1/r level; higher orders are
+// approximated by the network.
+//
+// Mouse: drag the source, or drag a room corner (white squares). Drags that
+// would make the room concave, or put the listener outside it, are refused.
+// Corner count slider adds a corner (splits the longest wall) or removes one.
+// Mouse wheel zooms.
+//
+// All delays crossfade when they change, so dragging is click-free.
+
+slider1:300<-2000,2000,1>Source X (cm, + = right)
+slider2:300<-2000,2000,1>Source Y (cm, + = front)
+slider3:100<0,1000,1>Stereo width (cm)
+slider4:1<0,1,1{Off,On}>Distance gain (direct)
+slider5:6<0,12,0.1>Rolloff (dB per doubling, direct)
+slider6:100<10,1000,1>Reference distance (cm, 0 dB)
+slider7:0<0,1,1{Relative to reference,Absolute}>Delay mode
+slider8:20<-20,40,0.1>Air temperature (C)
+slider9:17<0,30,0.1>Ear spacing (cm)
+slider10:15<1,100,1>Move crossfade (ms)
+slider11:0<-24,24,0.1>Output trim (dB)
+slider12:1<0,1,1{Off,On}>Room
+slider13:4<3,8,1>Room corners
+slider14:0.3<0,1,0.01>Wall absorption
+slider15:6000<500,20000,10>Wall HF damping (Hz)
+slider16:0<-60,12,0.1>Direct level (dB)
+slider17:0<-60,12,0.1>Room level (dB)
+slider18:-400<-2000,2000,1>-V1 X
+slider19:-300<-2000,2000,1>-V1 Y
+slider20:400<-2000,2000,1>-V2 X
+slider21:-300<-2000,2000,1>-V2 Y
+slider22:400<-2000,2000,1>-V3 X
+slider23:700<-2000,2000,1>-V3 Y
+slider24:-400<-2000,2000,1>-V4 X
+slider25:700<-2000,2000,1>-V4 Y
+slider26:0<-2000,2000,1>-V5 X
+slider27:0<-2000,2000,1>-V5 Y
+slider28:0<-2000,2000,1>-V6 X
+slider29:0<-2000,2000,1>-V6 Y
+slider30:0<-2000,2000,1>-V7 X
+slider31:0<-2000,2000,1>-V7 Y
+slider32:0<-2000,2000,1>-V8 X
+slider33:0<-2000,2000,1>-V8 Y
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+options:maxmem=16777216
+
+@init
+MAXN = 8;
+MAXGAIN = 3.981;          // +12 dB cap for direct paths inside the reference distance
+// One buffer length for everything: 57 m (stage diagonal) at the slowest
+// speed of sound (-20 C ~ 319 m/s) is ~0.179 s.
+L = ceil(0.18 * srate) + 16;
+
+// ---- buffers (each L long) ----
+// 0: input L, 1: input R, 2: mono (room feed), 3..10: node outputs,
+// 11..74: node->node lines, index 11 + k*8 + m carries the wave k -> m
+bL = 0; bR = L; bM = 2*L;
+NBUF = 75;
+
+// ---- state arrays ----
+ST = NBUF * L;
+t_cur = ST;          // tap: current delay
+t_nxt = ST + 100;    // tap: delay being faded to
+t_f   = ST + 200;    // tap: crossfade position
+t_act = ST + 300;    // tap: crossfade active
+t_dt  = ST + 400;    // tap: target delay (samples)
+t_g   = ST + 500;    // tap: smoothed gain
+t_gt  = ST + 600;    // tap: target gain
+t_buf = ST + 700;    // tap: buffer base
+t_r   = ST + 800;    // tap: distance (cm), display
+vx = ST + 900;  vy = ST + 910;     // room corners
+nx = ST + 920;  ny = ST + 930;     // wall nodes (reflection points)
+ps = ST + 940;  inw = ST + 950;    // per-sample scratch
+w_ms = ST + 960; w_db = ST + 970;  // display
+src_x = ST + 980; src_y = ST + 982; ear_x = ST + 984;
+lp = ST + 1000;                    // 64 one-pole states, index k*8+m
+STEND = ST + 1100;
+memset(0, 0, STEND);
+
+// Tap layout: 0..3 direct (src s, ear e -> s*2+e), 4..11 source->node k,
+// 12..27 node k -> ear e (12 + k*2 + e), 28..91 node k -> node m (28 + k*8 + m)
+NTAP = 92;
+t_buf[0] = bL; t_buf[1] = bL; t_buf[2] = bR; t_buf[3] = bR;
+k = 0;
+loop(MAXN,
+  t_buf[4 + k] = bM;
+  t_buf[12 + k*2] = (3 + k) * L;
+  t_buf[13 + k*2] = (3 + k) * L;
+  m = 0;
+  loop(MAXN, t_buf[28 + k*8 + m] = (11 + k*8 + m) * L; m += 1;);
+  k += 1;
+);
+
+w = 0;
+gk = 1 - exp(-1 / (0.005 * srate));   // 5 ms gain smoothing
+view_cm == 0 ? (view_cm = 1000;);
+last_cap = 0; drag = -2;
+
+// ---------- crossfaded delay tap ----------
+function tap(t) local(b, i, v)
+(
+  b = t_buf[t];
+  i = w - t_cur[t]; i < 0 ? (i += L;);
+  v = b[i];
+  t_act[t] ? (
+    i = w - t_nxt[t]; i < 0 ? (i += L;);
+    v += (b[i] - v) * t_f[t];
+    t_f[t] += finc;
+    t_f[t] >= 1 ? (t_cur[t] = t_nxt[t]; t_act[t] = 0;);
+  ) : (
+    t_cur[t] != t_dt[t] ? (t_nxt[t] = t_dt[t]; t_f[t] = 0; t_act[t] = 1;);
+  );
+  v;
+);
+
+function sg(t) ( t_g[t] += (t_gt[t] - t_g[t]) * gk; );
+
+function clampd(d) ( min(L - 2, max(0, floor(d + 0.5))); );
+
+function snap_all() local(t)
+(
+  t = 0;
+  loop(NTAP, t_cur[t] = t_dt[t]; t_act[t] = 0; t_g[t] = t_gt[t]; t += 1;);
+);
+
+function reset_room()
+(
+  memset(3 * L, 0, (NBUF - 3) * L);
+  memset(lp, 0, 64);
+);
+
+// ---------- room polygon ----------
+function read_vertex_sliders()
+(
+  vx[0] = slider18; vy[0] = slider19; vx[1] = slider20; vy[1] = slider21;
+  vx[2] = slider22; vy[2] = slider23; vx[3] = slider24; vy[3] = slider25;
+  vx[4] = slider26; vy[4] = slider27; vx[5] = slider28; vy[5] = slider29;
+  vx[6] = slider30; vy[6] = slider31; vx[7] = slider32; vy[7] = slider33;
+);
+
+function write_vertex_sliders()
+(
+  slider18 = vx[0]; slider19 = vy[0]; slider20 = vx[1]; slider21 = vy[1];
+  slider22 = vx[2]; slider23 = vy[2]; slider24 = vx[3]; slider25 = vy[3];
+  slider26 = vx[4]; slider27 = vy[4]; slider28 = vx[5]; slider29 = vy[5];
+  slider30 = vx[6]; slider31 = vy[6]; slider32 = vx[7]; slider33 = vy[7];
+  sliderchange(slider18); sliderchange(slider19); sliderchange(slider20); sliderchange(slider21);
+  sliderchange(slider22); sliderchange(slider23); sliderchange(slider24); sliderchange(slider25);
+  sliderchange(slider26); sliderchange(slider27); sliderchange(slider28); sliderchange(slider29);
+  sliderchange(slider30); sliderchange(slider31); sliderchange(slider32); sliderchange(slider33);
+);
+
+// strictly inside a counter-clockwise convex polygon
+function inside(qx, qy) local(i, b, ok)
+(
+  ok = 1; i = 0;
+  loop(nv,
+    b = (i + 1) % nv;
+    ((vx[b] - vx[i]) * (qy - vy[i]) - (vy[b] - vy[i]) * (qx - vx[i])) <= 0 ? (ok = 0;);
+    i += 1;
+  );
+  ok;
+);
+
+// convex, counter-clockwise, simple (winds once), walls >= 10 cm
+function convex_ok() local(i, b, c, e1x, e1y, e2x, e2y, cr, tot, ok)
+(
+  ok = 1; tot = 0; i = 0;
+  loop(nv,
+    b = (i + 1) % nv; c = (i + 2) % nv;
+    e1x = vx[b] - vx[i]; e1y = vy[b] - vy[i];
+    e2x = vx[c] - vx[b]; e2y = vy[c] - vy[b];
+    (e1x*e1x + e1y*e1y) < 100 ? (ok = 0;);
+    cr = e1x*e2y - e1y*e2x;
+    cr < -0.000001 ? (ok = 0;);
+    tot += atan2(cr, e1x*e2x + e1y*e2y);
+    i += 1;
+  );
+  abs(tot - 2*$pi) > 0.1 ? (ok = 0;);
+  ok;
+);
+
+// add a corner at the middle of the longest wall
+function add_vertex() local(i, b, j, best, l, mx, my)
+(
+  best = -1; j = 0; i = 0;
+  loop(nv,
+    b = (i + 1) % nv;
+    l = sqr(vx[b] - vx[i]) + sqr(vy[b] - vy[i]);
+    l > best ? (best = l; j = i;);
+    i += 1;
+  );
+  b = (j + 1) % nv;
+  mx = floor((vx[j] + vx[b]) * 0.5); my = floor((vy[j] + vy[b]) * 0.5);
+  i = nv;
+  loop(nv - j - 1, vx[i] = vx[i - 1]; vy[i] = vy[i - 1]; i -= 1;);
+  vx[j + 1] = mx; vy[j + 1] = my;
+  nv += 1;
+);
+
+// remove a corner, keeping the listener inside; returns 1 on success
+function remove_vertex() local(i, j, sx, sy, ok)
+(
+  ok = 0; i = nv - 1;
+  while (!ok && i >= 0) (
+    sx = vx[i]; sy = vy[i];
+    j = i; loop(nv - 1 - i, vx[j] = vx[j + 1]; vy[j] = vy[j + 1]; j += 1;);
+    nv -= 1;
+    inside(0, 0) ? (ok = 1;) : (
+      j = nv; loop(nv - i, vx[j] = vx[j - 1]; vy[j] = vy[j - 1]; j -= 1;);
+      vx[i] = sx; vy[i] = sy;
+      nv += 1;
+      i -= 1;
+    );
+  );
+  ok;
+);
+
+// first-order reflection point of the source (sxp, syp) seen from the
+// listener centre, on wall k
+function node_pos(k, sxp, syp) local(a, b, ux, uy, len, nnx, nny, d, rx, ry, den, t, px, py, s)
+(
+  a = k; b = (k + 1) % nv;
+  ux = vx[b] - vx[a]; uy = vy[b] - vy[a];
+  len = max(sqrt(ux*ux + uy*uy), 0.001);
+  nnx = -uy / len; nny = ux / len;
+  d = (sxp - vx[a]) * nnx + (syp - vy[a]) * nny;
+  rx = sxp - 2*d*nnx; ry = syp - 2*d*nny;          // image source
+  den = rx*nnx + ry*nny;
+  abs(den) > 0.000001 ? (
+    t = (vx[a]*nnx + vy[a]*nny) / den;
+    px = t*rx; py = t*ry;
+  ) : (
+    px = (vx[a] + vx[b]) * 0.5; py = (vy[a] + vy[b]) * 0.5;
+  );
+  s = ((px - vx[a]) * ux + (py - vy[a]) * uy) / (len*len);
+  s = max(0.02, min(0.98, s));
+  nx[k] = vx[a] + s*ux; ny[k] = vy[a] + s*uy;
+);
+
+// ---------- geometry -> delays and gains ----------
+function update_geom() local(dist, qx, qy, hw, s, e, k, m, t, dx, dy, r, g, d, dsk, dkm, off, dl, rl)
+(
+  x_cm = slider1; y_cm = slider2; width_cm = slider3;
+  gain_on = slider4; rolloff = slider5; ref_cm = slider6;
+  delay_mode = slider7; temp_c = slider8; ear_cm = slider9;
+  trim = 10 ^ (slider11 / 20);
+  room_on = slider12;
+  beta = sqrt(max(0, 1 - slider14));
+  damp = 1 - exp(-2 * $pi * slider15 / srate);
+  dl = 10 ^ (slider16 / 20) * trim;
+  rl = 10 ^ (slider17 / 20) * trim;
+  c = 331.3 * sqrt(1 + temp_c / 273.15);   // m/s
+  spc = srate / (c * 100);                 // samples per cm
+  finc = 1 / max(1, slider10 * 0.001 * srate);
+  off = delay_mode ? 0 : ref_cm * spc;     // relative mode offset (samples)
+
+  // stereo sub-sources
+  dist = sqrt(x_cm*x_cm + y_cm*y_cm);
+  dist > 0.001 ? (qx = y_cm / dist; qy = -x_cm / dist;) : (qx = 1; qy = 0;);
+  hw = width_cm * 0.5;
+  src_x[0] = x_cm - qx*hw; src_y[0] = y_cm - qy*hw;
+  src_x[1] = x_cm + qx*hw; src_y[1] = y_cm + qy*hw;
+  ear_x[0] = -ear_cm * 0.5; ear_x[1] = ear_cm * 0.5;
+
+  // direct paths
+  s = 0;
+  loop(2,
+    e = 0;
+    loop(2,
+      t = s*2 + e;
+      dx = src_x[s] - ear_x[e]; dy = src_y[s];
+      r = sqrt(dx*dx + dy*dy);
+      t_r[t] = r;
+      gain_on ? (
+        g = min((ref_cm / max(r, 1)) ^ (rolloff / 6.0206), MAXGAIN);
+      ) : (g = 1;);
+      t_gt[t] = g * 0.5 * dl;               // 0.5: L+R sum to unity for mono content
+      t_dt[t] = clampd(r * spc - off);
+      e += 1;
+    );
+    s += 1;
+  );
+
+  // room (SDN), fed from the mono mix at the source centre
+  src_inside = inside(x_cm, y_cm);
+  k = 0;
+  loop(nv,
+    node_pos(k, x_cm, y_cm);
+    dsk = max(10, sqrt(sqr(x_cm - nx[k]) + sqr(y_cm - ny[k])));
+    t_gt[4 + k] = ref_cm / dsk;
+    t_dt[4 + k] = clampd(dsk * spc - off);
+    e = 0;
+    loop(2,
+      dkm = sqrt(sqr(nx[k] - ear_x[e]) + sqr(ny[k]));
+      t_gt[12 + k*2 + e] = rl / (1 + dkm / dsk);
+      t_dt[12 + k*2 + e] = clampd(dkm * spc);
+      e += 1;
+    );
+    dkm = sqrt(sqr(nx[k]) + sqr(ny[k]));
+    w_ms[k] = (dsk + dkm) / (c * 0.1);       // cm / (m/s) -> ms
+    w_db[k] = 20 * log10(max(beta * ref_cm / (dsk + dkm), 0.000001));
+    k += 1;
+  );
+  k = 0;
+  loop(nv,
+    m = 0;
+    loop(nv,
+      m != k ? (
+        t_dt[28 + k*8 + m] = max(1, clampd(sqrt(sqr(nx[k] - nx[m]) + sqr(ny[k] - ny[m])) * spc));
+      );
+      m += 1;
+    );
+    k += 1;
+  );
+);
+
+read_vertex_sliders();
+nv = max(3, min(MAXN, slider13 | 0));
+update_geom();
+snap_all();
+
+@slider
+read_vertex_sliders();
+nv_new = max(3, min(MAXN, slider13 | 0));
+nv_new != nv ? (
+  while (nv < nv_new) ( add_vertex(); );
+  while (nv > nv_new && remove_vertex()) ( 0; );
+  slider13 = nv; sliderchange(slider13);
+  write_vertex_sliders();
+  reset_room();
+  update_geom();
+  snap_all();
+) : (
+  update_geom();
+);
+
+@sample
+bL[w] = spl0;
+bR[w] = spl1;
+bM[w] = 0.5 * (spl0 + spl1);
+
+// direct
+o0 = sg(0) * tap(0) + sg(2) * tap(2);
+o1 = sg(1) * tap(1) + sg(3) * tap(3);
+
+// room (scattering delay network)
+room_on ? (
+  sc2 = 2 / (nv - 1);
+  k = 0;
+  loop(nv, ps[k] = sg(4 + k) * tap(4 + k); k += 1;);
+  k = 0;
+  loop(nv,
+    // incoming waves from the other nodes, plus half the source pressure
+    sum = 0; m = 0;
+    loop(nv,
+      m != k ? (
+        x = tap(28 + m*8 + k) + 0.5 * ps[k];
+        inw[m] = x; sum += x;
+      );
+      m += 1;
+    );
+    // isotropic scattering, wall absorption, HF damping -> outgoing waves
+    sum *= sc2; pk = 0; m = 0;
+    loop(nv,
+      m != k ? (
+        j = k*8 + m;
+        lp[j] += (beta * (sum - inw[m]) - lp[j]) * damp;
+        lb = (11 + j) * L;
+        lb[w] = lp[j];
+        pk += lp[j];
+      );
+      m += 1;
+    );
+    nb = (3 + k) * L;
+    nb[w] = pk * sc2;     // node pressure toward the listener
+    k += 1;
+  );
+  // nodes -> ears
+  k = 0;
+  loop(nv,
+    o0 += sg(12 + k*2) * tap(12 + k*2);
+    o1 += sg(13 + k*2) * tap(13 + k*2);
+    k += 1;
+  );
+);
+
+w += 1; w >= L ? (w = 0;);
+spl0 = o0;
+spl1 = o1;
+
+@gfx 520 560
+cx = gfx_w * 0.5;
+cy = gfx_h * 0.5;
+sc = min(gfx_w, gfx_h) * 0.5 / view_cm;   // pixels per cm
+mx_cm = floor((mouse_x - cx) / sc + 0.5);
+my_cm = floor((cy - mouse_y) / sc + 0.5);
+
+// ---- mouse ----
+gdown = mouse_cap & 1;
+gdown && !(last_cap & 1) ? (
+  // pick a corner within 10 px, else the source
+  drag = -1;
+  room_on ? (
+    gbest = 100; gi = 0;
+    loop(nv,
+      gd2 = sqr(cx + vx[gi]*sc - mouse_x) + sqr(cy - vy[gi]*sc - mouse_y);
+      gd2 < gbest ? (gbest = gd2; drag = gi;);
+      gi += 1;
+    );
+  );
+  src_was_in = inside(x_cm, y_cm);
+);
+gdown ? (
+  mx_cm = max(-2000, min(2000, mx_cm));
+  my_cm = max(-2000, min(2000, my_cm));
+  drag >= 0 ? (
+    gox = vx[drag]; goy = vy[drag];
+    vx[drag] = mx_cm; vy[drag] = my_cm;
+    convex_ok() && inside(0, 0) && (!src_was_in || inside(x_cm, y_cm)) ? (
+      write_vertex_sliders();
+      update_geom();
+    ) : (
+      vx[drag] = gox; vy[drag] = goy;
+    );
+  ) : (drag == -1 ? (
+    !room_on || !src_was_in || inside(mx_cm, my_cm) ? (
+      slider1 = mx_cm; slider2 = my_cm;
+      update_geom();
+      slider_automate(slider1);
+      slider_automate(slider2);
+    );
+  ););
+) : (drag = -2;);
+last_cap = mouse_cap;
+
+mouse_wheel != 0 ? (
+  view_cm *= mouse_wheel > 0 ? 0.8 : 1.25;
+  view_cm = max(100, min(2000, view_cm));
+  mouse_wheel = 0;
+);
+
+// ---- background and grid ----
+gfx_set(0.08, 0.09, 0.11, 1);
+gfx_rect(0, 0, gfx_w, gfx_h);
+gstep = view_cm <= 400 ? 50 : (view_cm <= 1200 ? 100 : 500);
+gn = floor(2000 / gstep);
+gi = -gn;
+gfx_set(0.18, 0.2, 0.24, 1);
+loop(2*gn + 1,
+  gx = cx + gi*gstep*sc; gy = cy - gi*gstep*sc;
+  gfx_line(gx, 0, gx, gfx_h);
+  gfx_line(0, gy, gfx_w, gy);
+  gi += 1;
+);
+gfx_set(0.3, 0.33, 0.38, 1);
+gfx_line(cx, 0, cx, gfx_h);
+gfx_line(0, cy, gfx_w, cy);
+
+// reference distance ring
+gfx_set(0.25, 0.5, 0.35, 1);
+gfx_circle(cx, cy, ref_cm * sc, 0, 1);
+
+// ---- room ----
+room_on ? (
+  gi = 0;
+  loop(nv,
+    gb = (gi + 1) % nv;
+    gfx_set(0.85, 0.75, 0.4, 1);
+    gfx_line(cx + vx[gi]*sc, cy - vy[gi]*sc, cx + vx[gb]*sc, cy - vy[gb]*sc, 1);
+    // reflection path source -> node -> listener
+    gfx_set(0.5, 0.45, 0.3, 0.6);
+    gfx_line(cx + x_cm*sc, cy - y_cm*sc, cx + nx[gi]*sc, cy - ny[gi]*sc, 1);
+    gfx_line(cx + nx[gi]*sc, cy - ny[gi]*sc, cx, cy, 1);
+    gfx_set(1, 0.85, 0.3, 1);
+    gfx_circle(cx + nx[gi]*sc, cy - ny[gi]*sc, 3, 1, 1);
+    gi == drag ? gfx_set(1, 0.4, 0.4, 1) : gfx_set(1, 1, 1, 1);
+    gfx_rect(cx + vx[gi]*sc - 4, cy - vy[gi]*sc - 4, 9, 9);
+    gi += 1;
+  );
+);
+
+// ---- listener ----
+ghr = max(4, ear_cm * 0.5 * sc);
+gfx_set(0.8, 0.8, 0.85, 1);
+gfx_circle(cx, cy, ghr, 0, 1);
+gfx_triangle(cx - ghr*0.4, cy - ghr, cx + ghr*0.4, cy - ghr, cx, cy - ghr - 6);
+gfx_circle(cx + ear_x[0]*sc, cy, 2, 1, 1);
+gfx_circle(cx + ear_x[1]*sc, cy, 2, 1, 1);
+
+// ---- source ----
+glx = cx + src_x[0]*sc; gly = cy - src_y[0]*sc;
+grx = cx + src_x[1]*sc; gry = cy - src_y[1]*sc;
+gfx_set(0.6, 0.6, 0.6, 1);
+gfx_line(glx, gly, grx, gry, 1);
+gfx_set(0.35, 0.65, 1, 1);  gfx_circle(glx, gly, 5, 1, 1);
+gfx_set(1, 0.6, 0.25, 1);   gfx_circle(grx, gry, 5, 1, 1);
+gfx_set(1, 1, 1, 1);        gfx_circle(cx + x_cm*sc, cy - y_cm*sc, 3, 1, 1);
+
+// ---- readout ----
+gfx_set(0.9, 0.9, 0.9, 1);
+gfx_x = 6; gfx_y = 6;
+sprintf(#t, "View +/-%d cm   c = %.1f m/s", view_cm, c);
+gfx_drawstr(#t);
+gq = 0;
+loop(4,
+  gfx_x = 6; gfx_y += gfx_texth + 2;
+  sprintf(#t, "%s src > %s ear: %.0f cm  %.1f dB  %.2f ms",
+    gq < 2 ? "L" : "R", (gq & 1) ? "R" : "L",
+    t_r[gq], 20*log10(max(t_gt[gq] * 2 / (10 ^ (slider16 / 20) * trim), 0.000001)), t_dt[gq] / srate * 1000);
+  gfx_drawstr(#t);
+  gq += 1;
+);
+room_on ? (
+  gw = 0;
+  loop(nv,
+    gfx_x = 6; gfx_y += gfx_texth + 2;
+    sprintf(#t, "Wall %d reflection: %.2f ms  %.1f dB", gw + 1, w_ms[gw], w_db[gw]);
+    gfx_drawstr(#t);
+    gw += 1;
+  );
+  !src_inside ? (
+    gfx_set(1, 0.4, 0.4, 1);
+    gfx_x = 6; gfx_y += gfx_texth + 2;
+    gfx_drawstr("Source is outside the room");
+  );
+);
