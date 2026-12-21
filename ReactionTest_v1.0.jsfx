@@ -1,0 +1,335 @@
+desc:ReactionTest v1.0 - reaction time game for Novation Launchpad S
+//tags: MIDI game launchpad
+//author: Scott (PupDiogenes) + Claude
+//
+// SETUP: put on a track, input = Launchpad S (MIDI), record-arm + monitor on,
+// MIDI hardware output of the track = Launchpad S. LED data goes out on the
+// "LED bus" (default 16, same as Launchpad Control Centre). If pads never
+// light, set LED bus to 1 in the GUI.
+//
+// MODES (top buttons 1-3 choose while idle, or click in the GUI)
+//   Classic   : dark for a random delay, one pad lights green, hit it.
+//   Rush      : N pads back to back, next lights as soon as you hit one. Total time.
+//   Go/No-go  : like Classic, but some pads light RED. Leave those alone.
+// Tapping during the dark wait = false start (red flash, round restarts).
+// Wrong pad = penalty added to that round. Hitting a red No-go pad = error
+// (penalty added to your score).
+// 5th top button (session) = start / abort. Any pad starts from idle.
+// Keyboard (focused GUI): space = start/abort, any other key = hit.
+// Times have a fixed latency compensation subtracted (default 10 ms).
+// Every setting lives in the GUI; each is backed by a hidden slider.
+
+slider1:mode=0<0,2,1{Classic,Rush,Go/No-go}>-Mode
+slider2:rounds=5<1,20,1>-Rounds
+slider3:rush_n=20<5,64,1>-Rush pads
+slider4:dmin=1<0.5,5,0.1>-Min delay (s)
+slider5:dmax=4<0.5,8,0.1>-Max delay (s)
+slider6:penalty=200<0,1000,10>-Penalty (ms)
+slider7:comp=10<0,50,1>-Latency compensation (ms)
+slider8:led_bus=16<1,16,1>-LED bus
+
+in_pin:none
+out_pin:none
+options:no_meter
+
+@init
+ext_midi_bus=1;
+WANT=1000; SENT=1100; WCC=1200; SCC=1300; SYX=1400; HIST=1500; BEST=1700;
+
+// Launchpad S colours (velocity: green bits 5-4, red bits 1-0, +12 copy bits)
+OFF=12; RED=15; GREEN=60; AMBER=63; YELLOW=62; DIMGRN=28; DIMRED=13; DIMAMB=29;
+
+// states: 0 idle, 1 dark wait, 2 pad lit, 3 feedback flash, 4 results
+state=0; now=0; need_reset=1; sent_bus=-1;
+ri=0; errs=0; fstarts=0; last_rt=0; result=0; tgt=-1; nogo=0; pen=0;
+wr_pad=-1; wr_until=0; ft=0; fl_until=0; go_at=0; lit_at=0; do_scroll=0;
+key_req=0; pad_req=-1; mode_req=-1;
+
+function snd(a,b,c) ( midi_bus=led_bus-1; midisend(0,a,b,c); );
+function ntarget() ( mode==1 ? rush_n : rounds; );
+function secs(s) ( floor(s*srate); );
+
+function new_target() local(p) (
+  p=floor(rand(64)); p==tgt ? (p=(p+1+floor(rand(63)))%64);
+  tgt=p;
+);
+
+function schedule_wait() local(a,b) (
+  a=min(dmin,dmax); b=max(dmin,dmax);
+  go_at = now + secs(a + rand()*(b-a));
+  state=1;
+);
+
+function light(at) (
+  new_target(); pen=0; lit_at=at;
+  nogo = (mode==2) && (ri>0) && (rand()<0.3);
+  state=2;
+);
+
+function start_game() (
+  ri=0; errs=0; fstarts=0; last_rt=0; result=0; pen=0; tgt=-1; wr_pad=-1;
+  memset(HIST,0,64);
+  schedule_wait();
+);
+
+function flash(type,dur) ( ft=type; fl_until=now+secs(dur); state=3; );
+
+function finish() local(i,s) (
+  s=0; i=0; loop(ri, s+=HIST[i]; i+=1; );
+  result = mode==1 ? s : (s + errs*penalty)/max(1,ri);
+  (BEST[mode]==0 || result<BEST[mode]) ? BEST[mode]=result;
+  state=4; do_scroll=1;
+);
+
+function send_text() local(i,n) (
+  mode==1 ? sprintf(#s,"TIME %.2f",result/1000) :
+  mode==2 ? sprintf(#s,"AVG %d ERR %d",floor(result+0.5),errs) :
+            sprintf(#s,"AVG %d",floor(result+0.5));
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9;
+  SYX[5]=AMBER; SYX[6]=5;
+  n=strlen(#s); i=0; loop(n, SYX[7+i]=str_getchar(#s,i); i+=1; );
+  SYX[7+n]=0xF7;
+  midi_bus=led_bus-1; midisend_buf(0,SYX,8+n);
+);
+
+function stop_scroll() (
+  SYX[0]=0xF0; SYX[1]=0; SYX[2]=0x20; SYX[3]=0x29; SYX[4]=9; SYX[5]=0; SYX[6]=0xF7;
+  midi_bus=led_bus-1; midisend_buf(0,SYX,7);
+);
+
+// a hit on the lit target at sample time ev
+function hit_target(ev) local(rt) (
+  rt = max(0, (ev-lit_at)/srate*1000 - comp) + pen;
+  HIST[ri]=rt; last_rt=rt; ri+=1;
+  mode==1 ? (
+    ri>=ntarget() ? finish() : light(ev);
+  ) : (
+    flash(1,0.35);
+  );
+);
+
+// p: pad 0-63, or -1 = "any key" (counts as hitting the target)
+function press_pad(p,ev) (
+  state==4 ? ( stop_scroll(); state=0; ) :
+  state==0 ? start_game() :
+  state==1 ? ( fstarts+=1; flash(2,0.6); ) :
+  state==2 ? (
+    nogo ? ( errs+=1; flash(3,0.6); ) : (
+      (p<0 || p==tgt) ? hit_target(ev) : ( pen+=penalty; wr_pad=p; wr_until=now+secs(0.25); );
+    );
+  );
+);
+
+function session() (
+  state==4 ? stop_scroll();
+  (state==0 || state==4) ? start_game() : ( state=0; );
+);
+
+function set_mode(m) (
+  (state==0 || state==4) && m!=mode ? ( mode=m; slider_automate(mode); state==4 ? (stop_scroll(); state=0;); );
+);
+
+@slider
+rounds=max(1,min(20,floor(rounds+0.5)));
+rush_n=max(5,min(64,floor(rush_n+0.5)));
+
+@serialize
+sver=1; file_var(0,sver);
+file_mem(0,BEST,3);
+
+@block
+led_bus!=sent_bus ? need_reset=1;
+need_reset ? (
+  snd(0xB0,0,0); // reset
+  snd(0xB0,0,1); // X-Y layout
+  memset(SENT,OFF,64); memset(SCC,OFF,8);
+  sent_bus=led_bus; need_reset=0;
+);
+
+// --- input (swallowed, never passed through) ---
+while (midirecv(ofs,m1,m2,m3)) (
+  s=m1&0xF0;
+  s==0xB0 && m2>=104 && m2<=111 && m3>0 ? (
+    m2<=106 ? set_mode(m2-104) : (m2==108 ? session());
+  );
+  s==0xB0 && m2==0 && m3==3 && state==4 ? (state=0); // text finished
+  s==0x90 && m3>0 && (m2&15)<8 && m2<128 ? press_pad((m2>>4)*8+(m2&15), now+ofs);
+);
+key_req==1 ? session();
+key_req==2 ? press_pad(-1, now);
+key_req=0;
+pad_req>=0 ? ( press_pad(pad_req, now); pad_req=-1; );
+mode_req>=0 ? ( set_mode(mode_req); mode_req=-1; );
+
+// --- timers ---
+state==1 && now>=go_at ? light(now);
+state==2 && nogo && now>=lit_at+secs(1) ? flash(4,0.3); // correctly held off
+state==3 && now>=fl_until ? (
+  ri>=ntarget() ? finish() : schedule_wait();
+);
+
+// --- render ---
+memset(WANT,OFF,64);
+blink = floor(now/srate*2)%2;
+state==0 ? (
+  i=0; loop(8, WANT[i]=DIMGRN; WANT[56+i]=DIMGRN; WANT[i*8]=DIMGRN; WANT[i*8+7]=DIMGRN; i+=1; );
+  WANT[27]=WANT[28]=WANT[35]=WANT[36]=(blink ? AMBER : DIMAMB);
+);
+state==2 ? (
+  WANT[tgt] = nogo ? RED : GREEN;
+  wr_pad>=0 && now<wr_until ? WANT[wr_pad]=RED;
+);
+state==3 ? (
+  ft==1 ? (WANT[tgt]=YELLOW) :
+  ft==4 ? (WANT[tgt]=DIMAMB) :
+  ( i=0; loop(64, WANT[i]=(floor(now/srate*10)%2 ? RED : DIMRED); i+=1; ); );
+);
+state==4 ? (
+  i=0; loop(min(ri,64),
+    WANT[i] = HIST[i]<250 ? GREEN : (HIST[i]<350 ? AMBER : RED);
+    i+=1;
+  );
+);
+
+memset(WCC,OFF,8);
+i=0; loop(3,
+  WCC[i] = (i==mode ? GREEN : ((state==0 || state==4) ? DIMAMB : OFF));
+  i+=1;
+);
+WCC[4] = (state==0 || state==4) ? (blink ? GREEN : OFF) : DIMAMB;
+
+i=0; loop(64,
+  WANT[i]!=SENT[i] ? ( snd(0x90,(i>>3)*16+(i&7),WANT[i]); SENT[i]=WANT[i]; );
+  i+=1;
+);
+i=0; loop(8,
+  WCC[i]!=SCC[i] ? ( snd(0xB0,104+i,WCC[i]); SCC[i]=WCC[i]; );
+  i+=1;
+);
+do_scroll ? ( send_text(); do_scroll=0; );
+
+now+=samplesblock;
+
+@gfx 480 760
+function setv(v) local(r,g) (
+  r=v&3; g=(v>>4)&3;
+  (r||g) ? gfx_set(0.25+0.75*r/3, 0.25+0.75*g/3, 0.18) : gfx_set(0.80,0.80,0.78);
+);
+function hit(x,y,w,h) ( clk && mouse_x>=x && mouse_x<x+w && mouse_y>=y && mouse_y<y+h; );
+function button(x,y,w,h,lbl,on) (
+  on ? gfx_set(0.20,0.55,0.25) : gfx_set(0.30,0.30,0.32); gfx_rect(x,y,w,h);
+  gfx_set(0.9,0.9,0.9); gfx_x=x; gfx_y=y; gfx_drawstr(lbl,5,x+w,y+h);
+  hit(x,y,w,h);
+);
+function label(x,y,s) ( gfx_set(0.8,0.8,0.8); gfx_x=x; gfx_y=y+4; gfx_drawstr(s); );
+// spinner: returns -1, 0 or +1
+function spin(x,y,lbl,val) local(r) (
+  label(x,y,lbl);
+  r=0;
+  button(x+130,y,22,22,"-",0) ? r=-1;
+  gfx_set(0.95,0.95,0.95); gfx_x=x+154; gfx_y=y; gfx_drawstr(val,5,x+214,y+22);
+  button(x+216,y,22,22,"+",0) ? r=1;
+  r;
+);
+
+clk = (mouse_cap&1) && !lastcap;
+lastcap = mouse_cap&1;
+
+gfx_set(0.10,0.10,0.11); gfx_rect(0,0,gfx_w,gfx_h);
+u = min(gfx_w/10, 44);
+ox = (gfx_w-9.6*u)/2; oy = 8;
+gfx_set(0.22,0.22,0.23); gfx_rect(ox, oy, 9.6*u, 9.6*u);
+
+// top round buttons
+i=0; loop(8,
+  setv(WCC[i]); gfx_circle(ox+0.75*u+i*u, oy+0.75*u, 0.36*u, 1, 1);
+  i+=1;
+);
+gfx_set(0.1,0.1,0.1); gfx_setfont(1,"Arial",u*0.3);
+i=0; loop(3,
+  gfx_x=ox+0.75*u+i*u-0.2*u; gfx_y=oy+0.6*u;
+  gfx_drawstr(i==0?"CL":i==1?"RU":"GO");
+  i+=1;
+);
+// top buttons clickable: modes + session
+i=0; loop(8,
+  hit(ox+0.39*u+i*u, oy+0.39*u, 0.72*u, 0.72*u) ? ( i<3 ? (mode_req=i) : (i==4 ? key_req=1); );
+  i+=1;
+);
+
+// grid + right column
+r=0; loop(8,
+  c=0; loop(8,
+    setv(WANT[r*8+c]);
+    gfx_rect(ox+0.35*u+c*u, oy+1.45*u+r*u, 0.82*u, 0.82*u);
+    hit(ox+0.35*u+c*u, oy+1.45*u+r*u, 0.82*u, 0.82*u) ? pad_req=r*8+c;
+    c+=1;
+  );
+  gfx_set(0.80,0.80,0.78); gfx_circle(ox+8.75*u, oy+1.86*u+r*u, 0.36*u, 1, 1);
+  r+=1;
+);
+
+// readouts
+gfx_setfont(1,"Arial",16);
+y = oy+9.6*u+10;
+gfx_set(0.95,0.45,0.15); gfx_x=ox; gfx_y=y;
+gfx_drawstr(mode==0 ? "CLASSIC" : mode==1 ? "RUSH" : "GO / NO-GO");
+gfx_x=ox+130;
+gfx_drawstr(sprintf(#t,"Round %d / %d", min(ri+(state>=1 && state<=3), ntarget()), ntarget()));
+y+=22; gfx_set(0.85,0.85,0.85); gfx_x=ox; gfx_y=y;
+gfx_drawstr(sprintf(#t,"Last %d ms", floor(last_rt+0.5)));
+gfx_x=ox+130;
+mode==1 ? gfx_drawstr(sprintf(#t,"Best %.2f s", BEST[1]/1000))
+        : gfx_drawstr(sprintf(#t,"Best avg %d ms", floor(BEST[mode]+0.5)));
+y+=22; gfx_x=ox; gfx_y=y;
+state==4 ? (
+  mode==1 ? gfx_drawstr(sprintf(#t,"Total %.3f s  (%d ms per pad)", result/1000, floor(result/max(1,ri)+0.5)))
+          : gfx_drawstr(sprintf(#t,"Average %d ms", floor(result+0.5)));
+) : (
+  gfx_set(0.6,0.6,0.6);
+  gfx_drawstr(state==0 ? "Tap any pad / space / Start to begin" :
+              state==1 ? "Wait for it..." :
+              state==2 ? (nogo ? "RED: don't touch!" : "HIT IT!") : " ");
+);
+y+=22; gfx_set(0.7,0.7,0.7); gfx_x=ox; gfx_y=y;
+gfx_drawstr(sprintf(#t,"False starts %d", fstarts));
+mode==2 ? ( gfx_x=ox+130; gfx_drawstr(sprintf(#t,"No-go errors %d", errs)); );
+
+// history bars (0 to 600 ms)
+y+=26; bw = 9.6*u; bh = 60;
+gfx_set(0.17,0.17,0.18); gfx_rect(ox,y,bw,bh);
+gfx_set(0.3,0.3,0.3); gfx_line(ox, y+bh-250/600*bh, ox+bw, y+bh-250/600*bh);
+n=ntarget(); w=bw/max(n,1);
+i=0; loop(min(ri,n),
+  v=HIST[i]; hh=min(1,v/600)*bh;
+  v<250 ? gfx_set(0.3,0.8,0.35) : (v<350 ? gfx_set(0.9,0.7,0.2) : gfx_set(0.9,0.3,0.25));
+  gfx_rect(ox+i*w+1, y+bh-hh, max(1,w-2), hh);
+  i+=1;
+);
+
+// controls
+gfx_setfont(1,"Arial",14);
+y+=bh+12;
+button(ox,y,90,22,"Classic",mode==0) ? mode_req=0;
+button(ox+96,y,90,22,"Rush",mode==1) ? mode_req=1;
+button(ox+192,y,90,22,"Go/No-go",mode==2) ? mode_req=2;
+button(ox+bw-90,y,90,22,(state==0 || state==4) ? "Start" : "Stop",0) ? key_req=1;
+y+=30; d=spin(ox,y,"Rounds",sprintf(#t,"%d",rounds));
+d ? ( rounds=max(1,min(20,rounds+d)); slider_automate(rounds); );
+y+=26; d=spin(ox,y,"Rush pads",sprintf(#t,"%d",rush_n));
+d ? ( rush_n=max(5,min(64,rush_n+d)); slider_automate(rush_n); );
+y+=26; d=spin(ox,y,"Min delay",sprintf(#t,"%.1f s",dmin));
+d ? ( dmin=max(0.5,min(5,floor(dmin*10+d+0.5)/10)); slider_automate(dmin); );
+y+=26; d=spin(ox,y,"Max delay",sprintf(#t,"%.1f s",dmax));
+d ? ( dmax=max(0.5,min(8,floor(dmax*10+d+0.5)/10)); slider_automate(dmax); );
+y+=26; d=spin(ox,y,"Wrong-pad penalty",sprintf(#t,"%d ms",penalty));
+d ? ( penalty=max(0,min(1000,penalty+50*d)); slider_automate(penalty); );
+y+=26; d=spin(ox,y,"Latency comp",sprintf(#t,"%d ms",comp));
+d ? ( comp=max(0,min(50,comp+d)); slider_automate(comp); );
+y+=26; d=spin(ox,y,"LED bus",sprintf(#t,"%d",led_bus));
+d ? ( led_bus=max(1,min(16,led_bus+d)); slider_automate(led_bus); );
+y+=30; button(ox,y,110,22,"Reset bests",0) ? ( BEST[0]=BEST[1]=BEST[2]=0; );
+
+// keyboard
+ch=gfx_getchar();
+ch==32 ? (key_req=1) : (ch>0 && ch!=27 ? key_req=2);
