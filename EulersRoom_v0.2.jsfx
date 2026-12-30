@@ -1,0 +1,1519 @@
+desc:Euler's Room v0.2
+//tags: spatial multichannel stereo quad distance delay localization room reverb SDN EQ
+//author: Scott (design), v0.2
+//
+// Multi-input sound-stage placement in a shared draggable convex room, with an
+// EQ on every wall. Based on Atmospheric Localizer v0.3.
+//
+// 16 inputs as 8 pairs (1/2, 3/4 ... 15/16). Each pair is Off, one Stereo
+// source (L/R spread by a physical width in cm) or two Dual mono sources
+// placed separately. One listener and one room are shared by all sources.
+//
+// Listener at the origin facing +Y (up on screen). Mic array:
+//   Ears (2 mics): spacing apart on the X axis, facing left/right.
+//     Out 1 = L, out 2 = R.
+//   Quad (4 mics): square of side "spacing", each mic facing outward on its
+//     diagonal. Out 1 = front L, 2 = front R, 3 = rear L, 4 = rear R.
+// Outputs 5-16 (and 3-4 in Ears mode) are always silent, so no dry input
+// leaks through.
+//
+// Direct sound: per source and mic, distance gain, mic directivity and a
+// sample-accurate integer delay. Room: Scattering Delay Network
+// (De Sena et al. 2015, arXiv:1502.05751), one node per wall. Nodes sit at
+// the first-order reflection points of the centroid of the active sources;
+// each source's own first-order reflection time and 1/r level are kept exact
+// (relative to the listener centre).
+//
+// Wall EQ (reflections only, the direct sound is never filtered): low shelf,
+// bell, high shelf and overall level. Sound goes through a wall's EQ once per
+// bounce off that wall, so cuts add up along the tail.
+//   Shelves are first order (6 dB/octave). The bell is a second-order cut.
+//   Every band has the form 1 - amount * (lowpass, bandpass or highpass) with
+//   amount 0..1, so its gain is never above 1 at any frequency. Together with
+//   the lossless scattering and a fixed 0.05 dB loss per bounce, the room
+//   always dies away, even with every wall flat.
+//   A band at 0 dB costs no CPU.
+//
+// All controls are in the plug-in window (the slider list is hidden but every
+// control can still be automated). Drag a source dot to move it, drag a white
+// corner to reshape the room, click a wall to open its EQ in the panel, and
+// click empty space to go back to the sources. In the panel: drag a bar
+// left/right (Ctrl for fine), or use the mouse wheel over it. Click a button
+// to cycle it. Mouse wheel over the stage zooms.
+//
+// v0.2: starting room twice as long and wide (16 x 20 m), stage limits +/-40 m
+// (was 20), stereo pairs start 3 m wide.
+//
+// Needs REAPER 6.74 or later (more than 64 sliders).
+
+slider1:0<0,1,1{Ears (2 mics),Quad (4 mics)}>-Mic array
+slider2:17<0,300,0.1>-Mic spacing (cm)
+slider3:0<0,1,0.01>-Mic directivity (0 omni, 0.5 cardioid, 1 figure-8)
+slider4:1<0,1,1{Off,On}>-Distance gain
+slider5:6<0,12,0.1>-Rolloff (dB per doubling)
+slider6:100<10,1000,1>-Reference distance (cm)
+slider7:0<0,1,1{Relative,Absolute}>-Delay mode
+slider8:20<-20,40,0.1>-Air temperature (C)
+slider9:15<1,100,1>-Move crossfade (ms)
+slider10:0<-24,24,0.1>-Output trim (dB)
+slider11:1<0,1,1{Off,On}>-Room
+slider12:4<3,8,1>-Room corners
+slider15:0<-60,12,0.1>-Direct level (dB)
+slider16:0<-60,12,0.1>-Room level (dB)
+slider17:-800<-4000,4000,1>-Corner 1 X
+slider18:-600<-4000,4000,1>-Corner 1 Y
+slider19:800<-4000,4000,1>-Corner 2 X
+slider20:-600<-4000,4000,1>-Corner 2 Y
+slider21:800<-4000,4000,1>-Corner 3 X
+slider22:1400<-4000,4000,1>-Corner 3 Y
+slider23:-800<-4000,4000,1>-Corner 4 X
+slider24:1400<-4000,4000,1>-Corner 4 Y
+slider25:0<-4000,4000,1>-Corner 5 X
+slider26:0<-4000,4000,1>-Corner 5 Y
+slider27:0<-4000,4000,1>-Corner 6 X
+slider28:0<-4000,4000,1>-Corner 6 Y
+slider29:0<-4000,4000,1>-Corner 7 X
+slider30:0<-4000,4000,1>-Corner 7 Y
+slider31:0<-4000,4000,1>-Corner 8 X
+slider32:0<-4000,4000,1>-Corner 8 Y
+slider33:1<0,2,1{Off,Stereo,Dual mono}>-Pair 1/2 mode
+slider34:0<0,2,1{Off,Stereo,Dual mono}>-Pair 3/4 mode
+slider35:0<0,2,1{Off,Stereo,Dual mono}>-Pair 5/6 mode
+slider36:0<0,2,1{Off,Stereo,Dual mono}>-Pair 7/8 mode
+slider37:0<0,2,1{Off,Stereo,Dual mono}>-Pair 9/10 mode
+slider38:0<0,2,1{Off,Stereo,Dual mono}>-Pair 11/12 mode
+slider39:0<0,2,1{Off,Stereo,Dual mono}>-Pair 13/14 mode
+slider40:0<0,2,1{Off,Stereo,Dual mono}>-Pair 15/16 mode
+slider41:300<0,1000,1>-Pair 1/2 width (cm)
+slider42:300<0,1000,1>-Pair 3/4 width (cm)
+slider43:300<0,1000,1>-Pair 5/6 width (cm)
+slider44:300<0,1000,1>-Pair 7/8 width (cm)
+slider45:300<0,1000,1>-Pair 9/10 width (cm)
+slider46:300<0,1000,1>-Pair 11/12 width (cm)
+slider47:300<0,1000,1>-Pair 13/14 width (cm)
+slider48:300<0,1000,1>-Pair 15/16 width (cm)
+slider49:0<-4000,4000,1>-Ch 1 X
+slider65:300<-4000,4000,1>-Ch 1 Y
+slider50:-206<-4000,4000,1>-Ch 2 X
+slider66:218<-4000,4000,1>-Ch 2 Y
+slider51:-179<-4000,4000,1>-Ch 3 X
+slider67:241<-4000,4000,1>-Ch 3 Y
+slider52:-150<-4000,4000,1>-Ch 4 X
+slider68:260<-4000,4000,1>-Ch 4 Y
+slider53:-119<-4000,4000,1>-Ch 5 X
+slider69:275<-4000,4000,1>-Ch 5 Y
+slider54:-86<-4000,4000,1>-Ch 6 X
+slider70:287<-4000,4000,1>-Ch 6 Y
+slider55:-52<-4000,4000,1>-Ch 7 X
+slider71:295<-4000,4000,1>-Ch 7 Y
+slider56:-17<-4000,4000,1>-Ch 8 X
+slider72:299<-4000,4000,1>-Ch 8 Y
+slider57:17<-4000,4000,1>-Ch 9 X
+slider73:299<-4000,4000,1>-Ch 9 Y
+slider58:52<-4000,4000,1>-Ch 10 X
+slider74:295<-4000,4000,1>-Ch 10 Y
+slider59:86<-4000,4000,1>-Ch 11 X
+slider75:287<-4000,4000,1>-Ch 11 Y
+slider60:119<-4000,4000,1>-Ch 12 X
+slider76:275<-4000,4000,1>-Ch 12 Y
+slider61:150<-4000,4000,1>-Ch 13 X
+slider77:260<-4000,4000,1>-Ch 13 Y
+slider62:179<-4000,4000,1>-Ch 14 X
+slider78:241<-4000,4000,1>-Ch 14 Y
+slider63:206<-4000,4000,1>-Ch 15 X
+slider79:218<-4000,4000,1>-Ch 15 Y
+slider64:230<-4000,4000,1>-Ch 16 X
+slider80:193<-4000,4000,1>-Ch 16 Y
+slider81:0<-60,12,0.1>-Ch 1 level (dB)
+slider82:0<-60,12,0.1>-Ch 2 level (dB)
+slider83:0<-60,12,0.1>-Ch 3 level (dB)
+slider84:0<-60,12,0.1>-Ch 4 level (dB)
+slider85:0<-60,12,0.1>-Ch 5 level (dB)
+slider86:0<-60,12,0.1>-Ch 6 level (dB)
+slider87:0<-60,12,0.1>-Ch 7 level (dB)
+slider88:0<-60,12,0.1>-Ch 8 level (dB)
+slider89:0<-60,12,0.1>-Ch 9 level (dB)
+slider90:0<-60,12,0.1>-Ch 10 level (dB)
+slider91:0<-60,12,0.1>-Ch 11 level (dB)
+slider92:0<-60,12,0.1>-Ch 12 level (dB)
+slider93:0<-60,12,0.1>-Ch 13 level (dB)
+slider94:0<-60,12,0.1>-Ch 14 level (dB)
+slider95:0<-60,12,0.1>-Ch 15 level (dB)
+slider96:0<-60,12,0.1>-Ch 16 level (dB)
+slider97:0<0,1,1{On,Muted}>-Ch 1 mute
+slider98:0<0,1,1{On,Muted}>-Ch 2 mute
+slider99:0<0,1,1{On,Muted}>-Ch 3 mute
+slider100:0<0,1,1{On,Muted}>-Ch 4 mute
+slider101:0<0,1,1{On,Muted}>-Ch 5 mute
+slider102:0<0,1,1{On,Muted}>-Ch 6 mute
+slider103:0<0,1,1{On,Muted}>-Ch 7 mute
+slider104:0<0,1,1{On,Muted}>-Ch 8 mute
+slider105:0<0,1,1{On,Muted}>-Ch 9 mute
+slider106:0<0,1,1{On,Muted}>-Ch 10 mute
+slider107:0<0,1,1{On,Muted}>-Ch 11 mute
+slider108:0<0,1,1{On,Muted}>-Ch 12 mute
+slider109:0<0,1,1{On,Muted}>-Ch 13 mute
+slider110:0<0,1,1{On,Muted}>-Ch 14 mute
+slider111:0<0,1,1{On,Muted}>-Ch 15 mute
+slider112:0<0,1,1{On,Muted}>-Ch 16 mute
+slider113:120<20,2000,1>-Wall 1 low freq (Hz)
+slider114:0<-36,0,0.1>-Wall 1 low cut (dB)
+slider115:1000<50,16000,1>-Wall 1 bell freq (Hz)
+slider116:0<-36,0,0.1>-Wall 1 bell cut (dB)
+slider117:1<0.1,4,0.05>-Wall 1 bell width (oct)
+slider118:6000<500,20000,1>-Wall 1 high freq (Hz)
+slider119:-36<-36,0,0.1>-Wall 1 high cut (dB)
+slider120:-1.5<-36,0,0.1>-Wall 1 level (dB, -36 = off)
+slider121:120<20,2000,1>-Wall 2 low freq (Hz)
+slider122:0<-36,0,0.1>-Wall 2 low cut (dB)
+slider123:1000<50,16000,1>-Wall 2 bell freq (Hz)
+slider124:0<-36,0,0.1>-Wall 2 bell cut (dB)
+slider125:1<0.1,4,0.05>-Wall 2 bell width (oct)
+slider126:6000<500,20000,1>-Wall 2 high freq (Hz)
+slider127:-36<-36,0,0.1>-Wall 2 high cut (dB)
+slider128:-1.5<-36,0,0.1>-Wall 2 level (dB, -36 = off)
+slider129:120<20,2000,1>-Wall 3 low freq (Hz)
+slider130:0<-36,0,0.1>-Wall 3 low cut (dB)
+slider131:1000<50,16000,1>-Wall 3 bell freq (Hz)
+slider132:0<-36,0,0.1>-Wall 3 bell cut (dB)
+slider133:1<0.1,4,0.05>-Wall 3 bell width (oct)
+slider134:6000<500,20000,1>-Wall 3 high freq (Hz)
+slider135:-36<-36,0,0.1>-Wall 3 high cut (dB)
+slider136:-1.5<-36,0,0.1>-Wall 3 level (dB, -36 = off)
+slider137:120<20,2000,1>-Wall 4 low freq (Hz)
+slider138:0<-36,0,0.1>-Wall 4 low cut (dB)
+slider139:1000<50,16000,1>-Wall 4 bell freq (Hz)
+slider140:0<-36,0,0.1>-Wall 4 bell cut (dB)
+slider141:1<0.1,4,0.05>-Wall 4 bell width (oct)
+slider142:6000<500,20000,1>-Wall 4 high freq (Hz)
+slider143:-36<-36,0,0.1>-Wall 4 high cut (dB)
+slider144:-1.5<-36,0,0.1>-Wall 4 level (dB, -36 = off)
+slider145:120<20,2000,1>-Wall 5 low freq (Hz)
+slider146:0<-36,0,0.1>-Wall 5 low cut (dB)
+slider147:1000<50,16000,1>-Wall 5 bell freq (Hz)
+slider148:0<-36,0,0.1>-Wall 5 bell cut (dB)
+slider149:1<0.1,4,0.05>-Wall 5 bell width (oct)
+slider150:6000<500,20000,1>-Wall 5 high freq (Hz)
+slider151:-36<-36,0,0.1>-Wall 5 high cut (dB)
+slider152:-1.5<-36,0,0.1>-Wall 5 level (dB, -36 = off)
+slider153:120<20,2000,1>-Wall 6 low freq (Hz)
+slider154:0<-36,0,0.1>-Wall 6 low cut (dB)
+slider155:1000<50,16000,1>-Wall 6 bell freq (Hz)
+slider156:0<-36,0,0.1>-Wall 6 bell cut (dB)
+slider157:1<0.1,4,0.05>-Wall 6 bell width (oct)
+slider158:6000<500,20000,1>-Wall 6 high freq (Hz)
+slider159:-36<-36,0,0.1>-Wall 6 high cut (dB)
+slider160:-1.5<-36,0,0.1>-Wall 6 level (dB, -36 = off)
+slider161:120<20,2000,1>-Wall 7 low freq (Hz)
+slider162:0<-36,0,0.1>-Wall 7 low cut (dB)
+slider163:1000<50,16000,1>-Wall 7 bell freq (Hz)
+slider164:0<-36,0,0.1>-Wall 7 bell cut (dB)
+slider165:1<0.1,4,0.05>-Wall 7 bell width (oct)
+slider166:6000<500,20000,1>-Wall 7 high freq (Hz)
+slider167:-36<-36,0,0.1>-Wall 7 high cut (dB)
+slider168:-1.5<-36,0,0.1>-Wall 7 level (dB, -36 = off)
+slider169:120<20,2000,1>-Wall 8 low freq (Hz)
+slider170:0<-36,0,0.1>-Wall 8 low cut (dB)
+slider171:1000<50,16000,1>-Wall 8 bell freq (Hz)
+slider172:0<-36,0,0.1>-Wall 8 bell cut (dB)
+slider173:1<0.1,4,0.05>-Wall 8 bell width (oct)
+slider174:6000<500,20000,1>-Wall 8 high freq (Hz)
+slider175:-36<-36,0,0.1>-Wall 8 high cut (dB)
+slider176:-1.5<-36,0,0.1>-Wall 8 level (dB, -36 = off)
+
+in_pin:in 1
+in_pin:in 2
+in_pin:in 3
+in_pin:in 4
+in_pin:in 5
+in_pin:in 6
+in_pin:in 7
+in_pin:in 8
+in_pin:in 9
+in_pin:in 10
+in_pin:in 11
+in_pin:in 12
+in_pin:in 13
+in_pin:in 14
+in_pin:in 15
+in_pin:in 16
+out_pin:out 1 (L / front L)
+out_pin:out 2 (R / front R)
+out_pin:out 3 (rear L)
+out_pin:out 4 (rear R)
+out_pin:out 5 (silent)
+out_pin:out 6 (silent)
+out_pin:out 7 (silent)
+out_pin:out 8 (silent)
+out_pin:out 9 (silent)
+out_pin:out 10 (silent)
+out_pin:out 11 (silent)
+out_pin:out 12 (silent)
+out_pin:out 13 (silent)
+out_pin:out 14 (silent)
+out_pin:out 15 (silent)
+out_pin:out 16 (silent)
+
+options:maxmem=16777216
+
+@init
+MAXN = 8;
+MAXGAIN = 3.981;          // +12 dB cap for direct paths inside the reference distance
+// Buffer: 0.37 s covers the 114 m stage diagonal at the slowest speed of sound.
+L = ceil(0.37 * srate) + 16;
+
+// Buffers (each L long): 0..15 inputs, 16..23 node outputs,
+// 24..87 node->node lines (24 + k*8 + m carries the wave k -> m).
+NBUF = 88;
+memtop = NBUF * L;
+function alloc(n) ( memtop += n; memtop - n; );
+
+// Taps: 0..63 direct (ch*4 + mic), 64..191 ch -> node (64 + ch*8 + k),
+// 192..255 node -> node (192 + k*8 + m), 256..287 node -> mic (256 + k*4 + mic)
+NTAP = 288;
+t_cur = alloc(300); t_nxt = alloc(300); t_f = alloc(300); t_act = alloc(300);
+t_dt = alloc(300); t_g = alloc(300); t_gt = alloc(300); t_buf = alloc(300); t_r = alloc(300);
+// Room: corner x at [i], corner y at [8+i], EQ of wall k (corner k to k+1) at
+// [16 + k*8 + p], p = low freq, low cut, bell freq, bell cut, bell width,
+// high freq, high cut, level
+RSZ = 80;
+V = alloc(RSZ); GV = alloc(RSZ);
+nx = alloc(8); ny = alloc(8); nd = alloc(8); ps = alloc(8); inw = alloc(8);
+mx = alloc(4); my = alloc(4); fxv = alloc(4); fyv = alloc(4);
+ex = alloc(16); ey = alloc(16); eg = alloc(16); eon = alloc(16); eprev = alloc(16);
+alist = alloc(16); gin = alloc(16);
+sxp = alloc(16); syp = alloc(16); slv = alloc(16); smu = alloc(16);
+pmode = alloc(8); pwid = alloc(8);
+// wall EQ, 8 values per wall: low coef, low amount, bell g, bell k, bell amount,
+// high coef, high amount, level (eqt = target, eqc = smoothed)
+eqt = alloc(64); eqc = alloc(64); eqa = alloc(8); eqn = alloc(8);
+// EQ filter states, one per outgoing wave (k*8 + m)
+st_l = alloc(64); st_b1 = alloc(64); st_b2 = alloc(64); st_h = alloc(64);
+memset(0, 0, memtop);
+
+i = 0;
+loop(16,
+  m = 0;
+  loop(4, t_buf[i*4 + m] = i * L; m += 1;);
+  m = 0;
+  loop(8, t_buf[64 + i*8 + m] = i * L; m += 1;);
+  i += 1;
+);
+i = 0;
+loop(8,
+  m = 0;
+  loop(8, t_buf[192 + i*8 + m] = (24 + i*8 + m) * L; m += 1;);
+  m = 0;
+  loop(4, t_buf[256 + i*4 + m] = (16 + i) * L; m += 1;);
+  i += 1;
+);
+
+w = 0;
+gk = 1 - exp(-1 / (0.005 * srate));   // 5 ms gain smoothing
+eq_len = ceil(0.06 * srate);          // samples an EQ change takes to settle
+WALLMAX = 10 ^ (-0.05 / 20);          // a flat wall still loses 0.05 dB per bounce
+view_cm == 0 ? (view_cm = 1600;);
+last_cap = 0; gdrag = -100; ui_act = 0;
+sel < 0 || sel > 15 ? (sel = 0;);
+
+// ---------- delay taps ----------
+function tap(t) local(b, i, v)
+(
+  b = t_buf[t];
+  i = w - t_cur[t]; i < 0 ? (i += L;);
+  v = b[i];
+  t_act[t] ? (
+    i = w - t_nxt[t]; i < 0 ? (i += L;);
+    v += (b[i] - v) * t_f[t];
+    t_f[t] += finc;
+    t_f[t] >= 1 ? (t_cur[t] = t_nxt[t]; t_act[t] = 0;);
+  ) : (
+    t_cur[t] != t_dt[t] ? (t_nxt[t] = t_dt[t]; t_f[t] = 0; t_act[t] = 1;);
+  );
+  v;
+);
+
+function sg(t) ( t_g[t] += (t_gt[t] - t_g[t]) * gk; );
+
+function clampd(d) ( min(L - 2, max(0, floor(d + 0.5))); );
+
+function snap_tap(t) ( t_cur[t] = t_dt[t]; t_act[t] = 0; );
+
+// ---------- wall EQ ----------
+function eq_put(k, p, v)
+(
+  abs(eqt[k*8 + p] - v) > 0 ? (eqt[k*8 + p] = v; eqn[k] = eq_len;);
+);
+
+// targets for all walls from the room values P
+function update_eq(P) local(k, e, bw)
+(
+  k = 0;
+  loop(8,
+    e = P + 16 + k*8;
+    bw = 2 ^ max(0.1, e[4]);
+    eq_put(k, 0, 1 - exp(-2 * $pi * e[0] / srate));
+    eq_put(k, 1, 1 - 10 ^ (min(0, e[1]) / 20));
+    eq_put(k, 2, tan($pi * min(e[2] / srate, 0.45)));
+    eq_put(k, 3, (bw - 1) / sqrt(bw));
+    eq_put(k, 4, 1 - 10 ^ (min(0, e[3]) / 20));
+    eq_put(k, 5, 1 - exp(-2 * $pi * e[5] / srate));
+    eq_put(k, 6, 1 - 10 ^ (min(0, e[6]) / 20));
+    eq_put(k, 7, e[7] <= -35.95 ? 0 : WALLMAX * 10 ^ (min(0, e[7]) / 20));
+    k += 1;
+  );
+);
+
+function eq_a1(k) ( eqa[k] = 1 / (1 + eqc[k*8 + 2] * (eqc[k*8 + 2] + eqc[k*8 + 3])); );
+
+// jump to the targets; clears the filters of bands that are switched out
+function eq_snap(k) local(e)
+(
+  e = eqc + k*8;
+  memcpy(e, eqt + k*8, 8);
+  eqn[k] = 0;
+  eq_a1(k);
+  e[1] <= 0 ? memset(st_l + k*8, 0, 8);
+  e[4] <= 0 ? (memset(st_b1 + k*8, 0, 8); memset(st_b2 + k*8, 0, 8););
+  e[6] <= 0 ? memset(st_h + k*8, 0, 8);
+);
+
+// one smoothing step (called per sample while a wall's EQ is changing)
+function eq_glide(k) local(i)
+(
+  eqn[k] -= 1;
+  eqn[k] <= 0 ? eq_snap(k) : (
+    i = k*8;
+    loop(8, eqc[i] += (eqt[i] - eqc[i]) * gk; i += 1;);
+    eq_a1(k);
+  );
+);
+
+// gain of wall k's EQ at frequency f, in dB (for the curve in the panel)
+function eq_db(k, f) local(e, wf, cr, si, b, d, lr, li, m2, o, x)
+(
+  e = eqt + k*8;
+  wf = 2 * $pi * min(f / srate, 0.499);
+  cr = cos(wf); si = sin(wf);
+  m2 = e[7] * e[7];
+  b = 1 - e[0]; d = 1 - 2*b*cr + b*b;
+  lr = e[0] * (1 - b*cr) / d; li = -e[0] * b * si / d;
+  m2 *= sqr(1 - e[1]*lr) + sqr(e[1]*li);
+  o = tan(wf * 0.5) / e[2];
+  x = sqr(1 - o*o); d = sqr(e[3] * o);
+  m2 *= (x + d * sqr(1 - e[4])) / (x + d);
+  b = 1 - e[5]; d = 1 - 2*b*cr + b*b;
+  lr = e[5] * (1 - b*cr) / d; li = -e[5] * b * si / d;
+  m2 *= sqr(1 - e[6] + e[6]*lr) + sqr(e[6]*li);
+  10 * log10(max(m2, 0.0000000001));
+);
+
+function snap_all() local(t)
+(
+  t = 0;
+  loop(8, eq_snap(t); t += 1;);
+  t = 0;
+  loop(NTAP, snap_tap(t); t_g[t] = t_gt[t]; t += 1;);
+);
+
+function reset_room()
+(
+  memset(16 * L, 0, 72 * L);
+  memset(st_l, 0, 64); memset(st_b1, 0, 64); memset(st_b2, 0, 64); memset(st_h, 0, 64);
+);
+
+// ---------- room polygon (P: room values, laid out like V) ----------
+function inside(P, n, qx, qy) local(i, b, ok)
+(
+  ok = 1; i = 0;
+  loop(n,
+    b = (i + 1) % n;
+    ((P[b] - P[i]) * (qy - P[8+i]) - (P[8+b] - P[8+i]) * (qx - P[i])) <= 0 ? (ok = 0;);
+    i += 1;
+  );
+  ok;
+);
+
+// convex, counter-clockwise, winds once, walls >= 10 cm
+function convex_ok(P, n) local(i, b, c, e1x, e1y, e2x, e2y, cr, tot, ok)
+(
+  ok = 1; tot = 0; i = 0;
+  loop(n,
+    b = (i + 1) % n; c = (i + 2) % n;
+    e1x = P[b] - P[i]; e1y = P[8+b] - P[8+i];
+    e2x = P[c] - P[b]; e2y = P[8+c] - P[8+b];
+    (e1x*e1x + e1y*e1y) < 100 ? (ok = 0;);
+    cr = e1x*e2y - e1y*e2x;
+    cr < -0.000001 ? (ok = 0;);
+    tot += atan2(cr, e1x*e2x + e1y*e2y);
+    i += 1;
+  );
+  abs(tot - 2*$pi) > 0.1 ? (ok = 0;);
+  ok;
+);
+
+// add a corner at the middle of the longest wall, both halves keeping its EQ;
+// returns the new count
+function add_vertex(P, n) local(i, b, j, best, l, ax, ay)
+(
+  best = -1; j = 0; i = 0;
+  loop(n,
+    b = (i + 1) % n;
+    l = sqr(P[b] - P[i]) + sqr(P[8+b] - P[8+i]);
+    l > best ? (best = l; j = i;);
+    i += 1;
+  );
+  b = (j + 1) % n;
+  ax = floor((P[j] + P[b]) * 0.5); ay = floor((P[8+j] + P[8+b]) * 0.5);
+  i = n;
+  loop(n - j - 1, P[i] = P[i - 1]; P[8+i] = P[8+i - 1]; i -= 1;);
+  P[j + 1] = ax; P[8 + j + 1] = ay;
+  i = n;
+  loop(n - j, memcpy(P + 16 + i*8, P + 16 + (i - 1)*8, 8); i -= 1;);
+  n + 1;
+);
+
+// remove a corner, keeping the listener inside; returns the new count
+// (unchanged if no corner can go)
+function remove_vertex(P, n) local(i, j, sx, sy, ok)
+(
+  ok = 0; i = n - 1;
+  while (!ok && i >= 0) (
+    sx = P[i]; sy = P[8+i];
+    j = i; loop(n - 1 - i, P[j] = P[j + 1]; P[8+j] = P[8+j + 1]; j += 1;);
+    inside(P, n - 1, 0, 0) ? (ok = 1;) : (
+      j = n - 1; loop(n - 1 - i, P[j] = P[j - 1]; P[8+j] = P[8+j - 1]; j -= 1;);
+      P[i] = sx; P[8+i] = sy;
+      i -= 1;
+    );
+  );
+  ok ? (
+    // the wall before the removed corner keeps its EQ, later walls move down
+    j = i;
+    loop(n - 1 - i, memcpy(P + 16 + j*8, P + 16 + (j + 1)*8, 8); j += 1;);
+  );
+  ok ? n - 1 : n;
+);
+
+// first-order reflection point on wall k for a point (sx, sy) heard at the origin
+function node_pos(P, n, k, sx, sy) local(a, b, ux, uy, len, nnx, nny, d, rx, ry, den, t, qx, qy, s)
+(
+  a = k; b = (k + 1) % n;
+  ux = P[b] - P[a]; uy = P[8+b] - P[8+a];
+  len = max(sqrt(ux*ux + uy*uy), 0.001);
+  nnx = -uy / len; nny = ux / len;
+  d = (sx - P[a]) * nnx + (sy - P[8+a]) * nny;
+  rx = sx - 2*d*nnx; ry = sy - 2*d*nny;          // image source
+  den = rx*nnx + ry*nny;
+  abs(den) > 0.000001 ? (
+    t = (P[a]*nnx + P[8+a]*nny) / den;
+    qx = t*rx; qy = t*ry;
+  ) : (
+    qx = (P[a] + P[b]) * 0.5; qy = (P[8+a] + P[8+b]) * 0.5;
+  );
+  s = ((qx - P[a]) * ux + (qy - P[8+a]) * uy) / (len*len);
+  s = max(0.02, min(0.98, s));
+  nx[k] = P[a] + s*ux; ny[k] = P[8+a] + s*uy;
+);
+
+// distance from the origin to the image of (sx, sy) in wall k
+function img_dist(P, n, k, sx, sy) local(a, b, ux, uy, len, nnx, nny, d)
+(
+  a = k; b = (k + 1) % n;
+  ux = P[b] - P[a]; uy = P[8+b] - P[8+a];
+  len = max(sqrt(ux*ux + uy*uy), 0.001);
+  nnx = -uy / len; nny = ux / len;
+  d = (sx - P[a]) * nnx + (sy - P[8+a]) * nny;
+  sqrt(sqr(sx - 2*d*nnx) + sqr(sy - 2*d*nny));
+);
+
+// mic directivity gain for a sound arriving from (dx, dy) relative to mic q
+function dirg(q, dx, dy, r)
+(
+  r > 0.001 ? (1 - dira) + dira * (fxv[q]*dx + fyv[q]*dy) / r : 1;
+);
+
+// ---------- parameters ----------
+function read_params()
+(
+  mic_mode = slider1|0; mic_cm = slider2; dira = slider3;
+  gain_on = slider4; rolloff = slider5; ref_cm = slider6;
+  delay_mode = slider7; temp_c = slider8;
+  room_on = slider11;
+  V[0] = slider17; V[8] = slider18;
+  V[1] = slider19; V[9] = slider20;
+  V[2] = slider21; V[10] = slider22;
+  V[3] = slider23; V[11] = slider24;
+  V[4] = slider25; V[12] = slider26;
+  V[5] = slider27; V[13] = slider28;
+  V[6] = slider29; V[14] = slider30;
+  V[7] = slider31; V[15] = slider32;
+  V[16] = slider113; V[17] = slider114; V[18] = slider115; V[19] = slider116; V[20] = slider117; V[21] = slider118; V[22] = slider119; V[23] = slider120;
+  V[24] = slider121; V[25] = slider122; V[26] = slider123; V[27] = slider124; V[28] = slider125; V[29] = slider126; V[30] = slider127; V[31] = slider128;
+  V[32] = slider129; V[33] = slider130; V[34] = slider131; V[35] = slider132; V[36] = slider133; V[37] = slider134; V[38] = slider135; V[39] = slider136;
+  V[40] = slider137; V[41] = slider138; V[42] = slider139; V[43] = slider140; V[44] = slider141; V[45] = slider142; V[46] = slider143; V[47] = slider144;
+  V[48] = slider145; V[49] = slider146; V[50] = slider147; V[51] = slider148; V[52] = slider149; V[53] = slider150; V[54] = slider151; V[55] = slider152;
+  V[56] = slider153; V[57] = slider154; V[58] = slider155; V[59] = slider156; V[60] = slider157; V[61] = slider158; V[62] = slider159; V[63] = slider160;
+  V[64] = slider161; V[65] = slider162; V[66] = slider163; V[67] = slider164; V[68] = slider165; V[69] = slider166; V[70] = slider167; V[71] = slider168;
+  V[72] = slider169; V[73] = slider170; V[74] = slider171; V[75] = slider172; V[76] = slider173; V[77] = slider174; V[78] = slider175; V[79] = slider176;
+  pmode[0] = slider33|0; pwid[0] = slider41;
+  pmode[1] = slider34|0; pwid[1] = slider42;
+  pmode[2] = slider35|0; pwid[2] = slider43;
+  pmode[3] = slider36|0; pwid[3] = slider44;
+  pmode[4] = slider37|0; pwid[4] = slider45;
+  pmode[5] = slider38|0; pwid[5] = slider46;
+  pmode[6] = slider39|0; pwid[6] = slider47;
+  pmode[7] = slider40|0; pwid[7] = slider48;
+  sxp[0] = slider49; syp[0] = slider65; slv[0] = slider81; smu[0] = slider97|0;
+  sxp[1] = slider50; syp[1] = slider66; slv[1] = slider82; smu[1] = slider98|0;
+  sxp[2] = slider51; syp[2] = slider67; slv[2] = slider83; smu[2] = slider99|0;
+  sxp[3] = slider52; syp[3] = slider68; slv[3] = slider84; smu[3] = slider100|0;
+  sxp[4] = slider53; syp[4] = slider69; slv[4] = slider85; smu[4] = slider101|0;
+  sxp[5] = slider54; syp[5] = slider70; slv[5] = slider86; smu[5] = slider102|0;
+  sxp[6] = slider55; syp[6] = slider71; slv[6] = slider87; smu[6] = slider103|0;
+  sxp[7] = slider56; syp[7] = slider72; slv[7] = slider88; smu[7] = slider104|0;
+  sxp[8] = slider57; syp[8] = slider73; slv[8] = slider89; smu[8] = slider105|0;
+  sxp[9] = slider58; syp[9] = slider74; slv[9] = slider90; smu[9] = slider106|0;
+  sxp[10] = slider59; syp[10] = slider75; slv[10] = slider91; smu[10] = slider107|0;
+  sxp[11] = slider60; syp[11] = slider76; slv[11] = slider92; smu[11] = slider108|0;
+  sxp[12] = slider61; syp[12] = slider77; slv[12] = slider93; smu[12] = slider109|0;
+  sxp[13] = slider62; syp[13] = slider78; slv[13] = slider94; smu[13] = slider110|0;
+  sxp[14] = slider63; syp[14] = slider79; slv[14] = slider95; smu[14] = slider111|0;
+  sxp[15] = slider64; syp[15] = slider80; slv[15] = slider96; smu[15] = slider112|0;
+);
+
+function write_vertex_from(P)
+(
+  slider17 = P[0]; slider18 = P[8]; slider_automate(slider17); slider_automate(slider18);
+  slider19 = P[1]; slider20 = P[9]; slider_automate(slider19); slider_automate(slider20);
+  slider21 = P[2]; slider22 = P[10]; slider_automate(slider21); slider_automate(slider22);
+  slider23 = P[3]; slider24 = P[11]; slider_automate(slider23); slider_automate(slider24);
+  slider25 = P[4]; slider26 = P[12]; slider_automate(slider25); slider_automate(slider26);
+  slider27 = P[5]; slider28 = P[13]; slider_automate(slider27); slider_automate(slider28);
+  slider29 = P[6]; slider30 = P[14]; slider_automate(slider29); slider_automate(slider30);
+  slider31 = P[7]; slider32 = P[15]; slider_automate(slider31); slider_automate(slider32);
+);
+
+// i = wall*8 + p
+function set_eq(i, v)
+(
+  i == 0 ? (slider113 = v; slider_automate(slider113););
+  i == 1 ? (slider114 = v; slider_automate(slider114););
+  i == 2 ? (slider115 = v; slider_automate(slider115););
+  i == 3 ? (slider116 = v; slider_automate(slider116););
+  i == 4 ? (slider117 = v; slider_automate(slider117););
+  i == 5 ? (slider118 = v; slider_automate(slider118););
+  i == 6 ? (slider119 = v; slider_automate(slider119););
+  i == 7 ? (slider120 = v; slider_automate(slider120););
+  i == 8 ? (slider121 = v; slider_automate(slider121););
+  i == 9 ? (slider122 = v; slider_automate(slider122););
+  i == 10 ? (slider123 = v; slider_automate(slider123););
+  i == 11 ? (slider124 = v; slider_automate(slider124););
+  i == 12 ? (slider125 = v; slider_automate(slider125););
+  i == 13 ? (slider126 = v; slider_automate(slider126););
+  i == 14 ? (slider127 = v; slider_automate(slider127););
+  i == 15 ? (slider128 = v; slider_automate(slider128););
+  i == 16 ? (slider129 = v; slider_automate(slider129););
+  i == 17 ? (slider130 = v; slider_automate(slider130););
+  i == 18 ? (slider131 = v; slider_automate(slider131););
+  i == 19 ? (slider132 = v; slider_automate(slider132););
+  i == 20 ? (slider133 = v; slider_automate(slider133););
+  i == 21 ? (slider134 = v; slider_automate(slider134););
+  i == 22 ? (slider135 = v; slider_automate(slider135););
+  i == 23 ? (slider136 = v; slider_automate(slider136););
+  i == 24 ? (slider137 = v; slider_automate(slider137););
+  i == 25 ? (slider138 = v; slider_automate(slider138););
+  i == 26 ? (slider139 = v; slider_automate(slider139););
+  i == 27 ? (slider140 = v; slider_automate(slider140););
+  i == 28 ? (slider141 = v; slider_automate(slider141););
+  i == 29 ? (slider142 = v; slider_automate(slider142););
+  i == 30 ? (slider143 = v; slider_automate(slider143););
+  i == 31 ? (slider144 = v; slider_automate(slider144););
+  i == 32 ? (slider145 = v; slider_automate(slider145););
+  i == 33 ? (slider146 = v; slider_automate(slider146););
+  i == 34 ? (slider147 = v; slider_automate(slider147););
+  i == 35 ? (slider148 = v; slider_automate(slider148););
+  i == 36 ? (slider149 = v; slider_automate(slider149););
+  i == 37 ? (slider150 = v; slider_automate(slider150););
+  i == 38 ? (slider151 = v; slider_automate(slider151););
+  i == 39 ? (slider152 = v; slider_automate(slider152););
+  i == 40 ? (slider153 = v; slider_automate(slider153););
+  i == 41 ? (slider154 = v; slider_automate(slider154););
+  i == 42 ? (slider155 = v; slider_automate(slider155););
+  i == 43 ? (slider156 = v; slider_automate(slider156););
+  i == 44 ? (slider157 = v; slider_automate(slider157););
+  i == 45 ? (slider158 = v; slider_automate(slider158););
+  i == 46 ? (slider159 = v; slider_automate(slider159););
+  i == 47 ? (slider160 = v; slider_automate(slider160););
+  i == 48 ? (slider161 = v; slider_automate(slider161););
+  i == 49 ? (slider162 = v; slider_automate(slider162););
+  i == 50 ? (slider163 = v; slider_automate(slider163););
+  i == 51 ? (slider164 = v; slider_automate(slider164););
+  i == 52 ? (slider165 = v; slider_automate(slider165););
+  i == 53 ? (slider166 = v; slider_automate(slider166););
+  i == 54 ? (slider167 = v; slider_automate(slider167););
+  i == 55 ? (slider168 = v; slider_automate(slider168););
+  i == 56 ? (slider169 = v; slider_automate(slider169););
+  i == 57 ? (slider170 = v; slider_automate(slider170););
+  i == 58 ? (slider171 = v; slider_automate(slider171););
+  i == 59 ? (slider172 = v; slider_automate(slider172););
+  i == 60 ? (slider173 = v; slider_automate(slider173););
+  i == 61 ? (slider174 = v; slider_automate(slider174););
+  i == 62 ? (slider175 = v; slider_automate(slider175););
+  i == 63 ? (slider176 = v; slider_automate(slider176););
+);
+
+function write_eq_from(P) local(i)
+(
+  i = 0;
+  loop(64, set_eq(i, P[16 + i]); i += 1;);
+);
+
+function set_pm(i, v)
+(
+  i == 0 ? (slider33 = v; slider_automate(slider33););
+  i == 1 ? (slider34 = v; slider_automate(slider34););
+  i == 2 ? (slider35 = v; slider_automate(slider35););
+  i == 3 ? (slider36 = v; slider_automate(slider36););
+  i == 4 ? (slider37 = v; slider_automate(slider37););
+  i == 5 ? (slider38 = v; slider_automate(slider38););
+  i == 6 ? (slider39 = v; slider_automate(slider39););
+  i == 7 ? (slider40 = v; slider_automate(slider40););
+);
+
+function set_pw(i, v)
+(
+  i == 0 ? (slider41 = v; slider_automate(slider41););
+  i == 1 ? (slider42 = v; slider_automate(slider42););
+  i == 2 ? (slider43 = v; slider_automate(slider43););
+  i == 3 ? (slider44 = v; slider_automate(slider44););
+  i == 4 ? (slider45 = v; slider_automate(slider45););
+  i == 5 ? (slider46 = v; slider_automate(slider46););
+  i == 6 ? (slider47 = v; slider_automate(slider47););
+  i == 7 ? (slider48 = v; slider_automate(slider48););
+);
+
+function set_sx(i, v)
+(
+  i == 0 ? (slider49 = v; slider_automate(slider49););
+  i == 1 ? (slider50 = v; slider_automate(slider50););
+  i == 2 ? (slider51 = v; slider_automate(slider51););
+  i == 3 ? (slider52 = v; slider_automate(slider52););
+  i == 4 ? (slider53 = v; slider_automate(slider53););
+  i == 5 ? (slider54 = v; slider_automate(slider54););
+  i == 6 ? (slider55 = v; slider_automate(slider55););
+  i == 7 ? (slider56 = v; slider_automate(slider56););
+  i == 8 ? (slider57 = v; slider_automate(slider57););
+  i == 9 ? (slider58 = v; slider_automate(slider58););
+  i == 10 ? (slider59 = v; slider_automate(slider59););
+  i == 11 ? (slider60 = v; slider_automate(slider60););
+  i == 12 ? (slider61 = v; slider_automate(slider61););
+  i == 13 ? (slider62 = v; slider_automate(slider62););
+  i == 14 ? (slider63 = v; slider_automate(slider63););
+  i == 15 ? (slider64 = v; slider_automate(slider64););
+);
+
+function set_sy(i, v)
+(
+  i == 0 ? (slider65 = v; slider_automate(slider65););
+  i == 1 ? (slider66 = v; slider_automate(slider66););
+  i == 2 ? (slider67 = v; slider_automate(slider67););
+  i == 3 ? (slider68 = v; slider_automate(slider68););
+  i == 4 ? (slider69 = v; slider_automate(slider69););
+  i == 5 ? (slider70 = v; slider_automate(slider70););
+  i == 6 ? (slider71 = v; slider_automate(slider71););
+  i == 7 ? (slider72 = v; slider_automate(slider72););
+  i == 8 ? (slider73 = v; slider_automate(slider73););
+  i == 9 ? (slider74 = v; slider_automate(slider74););
+  i == 10 ? (slider75 = v; slider_automate(slider75););
+  i == 11 ? (slider76 = v; slider_automate(slider76););
+  i == 12 ? (slider77 = v; slider_automate(slider77););
+  i == 13 ? (slider78 = v; slider_automate(slider78););
+  i == 14 ? (slider79 = v; slider_automate(slider79););
+  i == 15 ? (slider80 = v; slider_automate(slider80););
+);
+
+function set_lv(i, v)
+(
+  i == 0 ? (slider81 = v; slider_automate(slider81););
+  i == 1 ? (slider82 = v; slider_automate(slider82););
+  i == 2 ? (slider83 = v; slider_automate(slider83););
+  i == 3 ? (slider84 = v; slider_automate(slider84););
+  i == 4 ? (slider85 = v; slider_automate(slider85););
+  i == 5 ? (slider86 = v; slider_automate(slider86););
+  i == 6 ? (slider87 = v; slider_automate(slider87););
+  i == 7 ? (slider88 = v; slider_automate(slider88););
+  i == 8 ? (slider89 = v; slider_automate(slider89););
+  i == 9 ? (slider90 = v; slider_automate(slider90););
+  i == 10 ? (slider91 = v; slider_automate(slider91););
+  i == 11 ? (slider92 = v; slider_automate(slider92););
+  i == 12 ? (slider93 = v; slider_automate(slider93););
+  i == 13 ? (slider94 = v; slider_automate(slider94););
+  i == 14 ? (slider95 = v; slider_automate(slider95););
+  i == 15 ? (slider96 = v; slider_automate(slider96););
+);
+
+function set_mu(i, v)
+(
+  i == 0 ? (slider97 = v; slider_automate(slider97););
+  i == 1 ? (slider98 = v; slider_automate(slider98););
+  i == 2 ? (slider99 = v; slider_automate(slider99););
+  i == 3 ? (slider100 = v; slider_automate(slider100););
+  i == 4 ? (slider101 = v; slider_automate(slider101););
+  i == 5 ? (slider102 = v; slider_automate(slider102););
+  i == 6 ? (slider103 = v; slider_automate(slider103););
+  i == 7 ? (slider104 = v; slider_automate(slider104););
+  i == 8 ? (slider105 = v; slider_automate(slider105););
+  i == 9 ? (slider106 = v; slider_automate(slider106););
+  i == 10 ? (slider107 = v; slider_automate(slider107););
+  i == 11 ? (slider108 = v; slider_automate(slider108););
+  i == 12 ? (slider109 = v; slider_automate(slider109););
+  i == 13 ? (slider110 = v; slider_automate(slider110););
+  i == 14 ? (slider111 = v; slider_automate(slider111););
+  i == 15 ? (slider112 = v; slider_automate(slider112););
+);
+
+// ---------- settings -> delays, gains and wall EQ ----------
+function update_geom() local(h, p, s0, s1, md, x, y, d, qx, qy, hw, g, s, q, t, dx, dy, r, k, m, cxs, cys, nc, pd, off, dl, rl, trim)
+(
+  trim = 10 ^ (slider10 / 20);
+  dl = 10 ^ (slider15 / 20) * trim;
+  rl = 10 ^ (slider16 / 20) * trim;
+  spd = 331.3 * sqrt(1 + temp_c / 273.15); // m/s
+  spc = srate / (spd * 100);                // samples per cm
+  finc = 1 / max(1, slider9 * 0.001 * srate);
+  off = delay_mode ? 0 : ref_cm * spc;     // relative mode offset (samples)
+  nm = mic_mode ? 4 : 2;
+
+  // mic positions and facing
+  h = mic_cm * 0.5;
+  mic_mode ? (
+    mx[0] = -h; my[0] =  h; fxv[0] = -0.7071; fyv[0] =  0.7071;
+    mx[1] =  h; my[1] =  h; fxv[1] =  0.7071; fyv[1] =  0.7071;
+    mx[2] = -h; my[2] = -h; fxv[2] = -0.7071; fyv[2] = -0.7071;
+    mx[3] =  h; my[3] = -h; fxv[3] =  0.7071; fyv[3] = -0.7071;
+  ) : (
+    mx[0] = -h; my[0] = 0; fxv[0] = -1; fyv[0] = 0;
+    mx[1] =  h; my[1] = 0; fxv[1] =  1; fyv[1] = 0;
+  );
+
+  // emitters: one per input channel
+  cxs = 0; cys = 0; nc = 0;
+  p = 0;
+  loop(8,
+    s0 = p*2; s1 = s0 + 1; md = pmode[p];
+    md == 1 ? (
+      x = sxp[s0]; y = syp[s0];
+      d = sqrt(x*x + y*y);
+      d > 0.001 ? (qx = y / d; qy = -x / d;) : (qx = 1; qy = 0;);
+      hw = pwid[p] * 0.5;
+      ex[s0] = x - qx*hw; ey[s0] = y - qy*hw;
+      ex[s1] = x + qx*hw; ey[s1] = y + qy*hw;
+      g = smu[s0] ? 0 : 0.5 * 10 ^ (slv[s0] / 20);   // 0.5: L+R sum to unity for mono content
+      eg[s0] = g; eg[s1] = g;
+      eon[s0] = 1; eon[s1] = 1;
+      cxs += x; cys += y; nc += 1;
+    ) : (
+      md == 2 ? (
+        ex[s0] = sxp[s0]; ey[s0] = syp[s0];
+        ex[s1] = sxp[s1]; ey[s1] = syp[s1];
+        eg[s0] = smu[s0] ? 0 : 10 ^ (slv[s0] / 20);
+        eg[s1] = smu[s1] ? 0 : 10 ^ (slv[s1] / 20);
+        eon[s0] = 1; eon[s1] = 1;
+        cxs += ex[s0] + ex[s1]; cys += ey[s0] + ey[s1]; nc += 2;
+      ) : (
+        eon[s0] = 0; eon[s1] = 0; eg[s0] = 0; eg[s1] = 0;
+      );
+    );
+    p += 1;
+  );
+  nc > 0 ? (cxs /= nc; cys /= nc;) : (cxs = 0; cys = 100;);
+  na_new = 0;
+  s = 0;
+  loop(16, eon[s] ? (alist[na_new] = s; na_new += 1;); s += 1;);
+  na = na_new;
+
+  // room nodes
+  k = 0;
+  loop(nv,
+    node_pos(V, nv, k, cxs, cys);
+    nd[k] = sqrt(sqr(nx[k]) + sqr(ny[k]));
+    k += 1;
+  );
+
+  // direct and source -> node taps
+  s = 0;
+  loop(16,
+    eon[s] ? (
+      q = 0;
+      loop(4,
+        t = s*4 + q;
+        q < nm ? (
+          dx = ex[s] - mx[q]; dy = ey[s] - my[q];
+          r = sqrt(dx*dx + dy*dy);
+          t_r[t] = r;
+          gain_on ? (
+            g = min((ref_cm / max(r, 1)) ^ (rolloff / 6.0206), MAXGAIN);
+          ) : (g = 1;);
+          t_gt[t] = g * eg[s] * dl * dirg(q, dx, dy, r);
+          t_dt[t] = clampd(r * spc - off);
+        ) : (t_gt[t] = 0;);
+        q += 1;
+      );
+      k = 0;
+      loop(nv,
+        t = 64 + s*8 + k;
+        pd = img_dist(V, nv, k, ex[s], ey[s]);
+        t_gt[t] = ref_cm / max(pd, 10) * eg[s];
+        t_dt[t] = clampd((pd - nd[k]) * spc - off);
+        k += 1;
+      );
+      !eprev[s] ? (
+        // newly active: jump straight to the right delays, fade gain in from 0
+        q = 0; loop(4, t = s*4 + q; snap_tap(t); t_g[t] = 0; q += 1;);
+        k = 0; loop(8, t = 64 + s*8 + k; snap_tap(t); t_g[t] = 0; k += 1;);
+      );
+    ) : (
+      q = 0; loop(4, t_gt[s*4 + q] = 0; q += 1;);
+      k = 0; loop(8, t_gt[64 + s*8 + k] = 0; k += 1;);
+    );
+    eprev[s] = eon[s];
+    s += 1;
+  );
+
+  // node -> mic and node -> node taps
+  k = 0;
+  loop(nv,
+    q = 0;
+    loop(4,
+      t = 256 + k*4 + q;
+      q < nm ? (
+        dx = nx[k] - mx[q]; dy = ny[k] - my[q];
+        r = sqrt(dx*dx + dy*dy);
+        t_gt[t] = rl * dirg(q, dx, dy, r);
+        t_dt[t] = clampd(r * spc);
+      ) : (t_gt[t] = 0;);
+      q += 1;
+    );
+    m = 0;
+    loop(nv,
+      m != k ? (
+        t_dt[192 + k*8 + m] = max(1, clampd(sqrt(sqr(nx[k] - nx[m]) + sqr(ny[k] - ny[m])) * spc));
+      );
+      m += 1;
+    );
+    k += 1;
+  );
+  update_eq(V);
+);
+
+// ---------- panel widgets (used by @gfx) ----------
+function ui_header(lbl)
+(
+  ry += 4;
+  gfx_set(0.95, 0.78, 0.35, 1);
+  gfx_x = px; gfx_y = ry;
+  gfx_drawstr(lbl);
+  ry += gfx_texth + 4;
+);
+
+function ui_label(lbl)
+(
+  gfx_set(0.78, 0.78, 0.82, 1);
+  gfx_x = px; gfx_y = ry + 2;
+  gfx_drawstr(lbl);
+);
+
+function ui_hit(bx, bw) ( mouse_x >= bx && mouse_x < bx + bw && mouse_y >= ry && mouse_y < ry + 16; );
+
+// horizontal value bar; returns the (possibly changed) value
+function ui_num(id, lbl, v, lo, hi, stp, fmt) local(bx, bw, f, inc)
+(
+  bx = px + 105; bw = pw - 120;
+  ui_label(lbl);
+  gclick && ui_hit(bx, bw) ? (ui_act = id; ui_sx = mouse_x; ui_sv = v;);
+  ui_act == id && gdown ? (
+    f = (mouse_cap & 4) ? 0.1 : 1;
+    v = ui_sv + (mouse_x - ui_sx) / bw * (hi - lo) * f;
+    v = max(lo, min(hi, floor(v / stp + 0.5) * stp));
+  );
+  mouse_wheel != 0 && ui_hit(bx, bw) ? (
+    inc = max(stp, floor((hi - lo) * 0.01 / stp + 0.5) * stp);
+    v = max(lo, min(hi, floor((v + (mouse_wheel > 0 ? inc : -inc)) / stp + 0.5) * stp));
+    mouse_wheel = 0;
+  );
+  gfx_set(0.2, 0.22, 0.26, 1);
+  gfx_rect(bx, ry, bw, 16);
+  ui_act == id ? gfx_set(0.4, 0.65, 0.95, 1) : gfx_set(0.3, 0.5, 0.75, 1);
+  gfx_rect(bx, ry, max(0, min(1, (v - lo) / (hi - lo))) * bw, 16);
+  gfx_set(1, 1, 1, 1);
+  gfx_x = bx + 4; gfx_y = ry + 2;
+  sprintf(#ui_t, fmt, v);
+  gfx_drawstr(#ui_t);
+  ry += 20;
+  v;
+);
+
+// like ui_num for frequencies: logarithmic, whole Hz
+function ui_freq(id, lbl, v, lo, hi) local(bx, bw, f, rg)
+(
+  bx = px + 105; bw = pw - 120; rg = log(hi / lo);
+  ui_label(lbl);
+  gclick && ui_hit(bx, bw) ? (ui_act = id; ui_sx = mouse_x; ui_sv = v;);
+  ui_act == id && gdown ? (
+    f = (mouse_cap & 4) ? 0.1 : 1;
+    v = floor(ui_sv * exp((mouse_x - ui_sx) / bw * rg * f) + 0.5);
+    v = max(lo, min(hi, v));
+  );
+  mouse_wheel != 0 && ui_hit(bx, bw) ? (
+    v = max(lo, min(hi, floor(v * (mouse_wheel > 0 ? 1.03 : 1 / 1.03) + 0.5)));
+    mouse_wheel = 0;
+  );
+  gfx_set(0.2, 0.22, 0.26, 1);
+  gfx_rect(bx, ry, bw, 16);
+  ui_act == id ? gfx_set(0.4, 0.65, 0.95, 1) : gfx_set(0.3, 0.5, 0.75, 1);
+  gfx_rect(bx, ry, max(0, min(1, log(max(v, lo) / lo) / rg)) * bw, 16);
+  gfx_set(1, 1, 1, 1);
+  gfx_x = bx + 4; gfx_y = ry + 2;
+  sprintf(#ui_t, "%.0f Hz", v);
+  gfx_drawstr(#ui_t);
+  ry += 20;
+  v;
+);
+
+// plain button on the current row; returns 1 when clicked
+function ui_btn(bx, bw, lbl)
+(
+  gfx_set(0.24, 0.27, 0.32, 1);
+  gfx_rect(bx, ry, bw, 16);
+  gfx_set(0.45, 0.5, 0.58, 1);
+  gfx_rect(bx, ry, bw, 16, 0);
+  gfx_set(1, 1, 1, 1);
+  gfx_x = bx + 6; gfx_y = ry + 2;
+  gfx_drawstr(lbl);
+  gclick && ui_hit(bx, bw);
+);
+
+// button that cycles through n choices; returns the (possibly changed) value
+function ui_enum(id, lbl, v, n, s0, s1, s2) local(bx, bw)
+(
+  bx = px + 105; bw = pw - 120;
+  ui_label(lbl);
+  gclick && ui_hit(bx, bw) ? (v = ((v|0) + 1) % n;);
+  gfx_set(0.24, 0.27, 0.32, 1);
+  gfx_rect(bx, ry, bw, 16);
+  gfx_set(0.45, 0.5, 0.58, 1);
+  gfx_rect(bx, ry, bw, 16, 0);
+  gfx_set(1, 1, 1, 1);
+  gfx_x = bx + 6; gfx_y = ry + 2;
+  gfx_drawstr((v|0) == 0 ? s0 : ((v|0) == 1 ? s1 : s2));
+  ry += 20;
+  v;
+);
+
+// colour for pair p
+function pcol(p, a)
+(
+  gfx_set(0.55 + 0.45*cos(p*0.785), 0.55 + 0.45*cos(p*0.785 - 2.094), 0.55 + 0.45*cos(p*0.785 + 2.094), a);
+);
+
+// a channel slot is shown on the stage if its pair is on (stereo: even slot only)
+function slot_vis(s) ( pmode[s >> 1] == 2 || (pmode[s >> 1] == 1 && !(s & 1)); );
+
+read_params();
+nv = max(3, min(MAXN, slider12|0));
+update_geom();
+snap_all();
+
+@slider
+read_params();
+nv_new = max(3, min(MAXN, slider12|0));
+nv_new != nv ? (
+  while (nv < nv_new) ( nv = add_vertex(V, nv); );
+  nv_try = nv;
+  while (nv > nv_new && (nv_try = remove_vertex(V, nv)) < nv) ( nv = nv_try; );
+  slider12 = nv; slider_automate(slider12);
+  write_vertex_from(V);
+  write_eq_from(V);
+  reset_room();
+  update_geom();
+  snap_all();
+) : (
+  update_geom();
+);
+
+@sample
+ch = 0;
+loop(16, bb = ch * L; bb[w] = spl(ch); ch += 1;);
+
+o0 = 0; o1 = 0; o2 = 0; o3 = 0;
+
+// direct
+ai = 0;
+loop(na,
+  t = alist[ai] * 4;
+  o0 += sg(t) * tap(t);
+  o1 += sg(t + 1) * tap(t + 1);
+  nm == 4 ? (
+    o2 += sg(t + 2) * tap(t + 2);
+    o3 += sg(t + 3) * tap(t + 3);
+  );
+  ai += 1;
+);
+
+// room (scattering delay network)
+room_on ? (
+  sc2 = 2 / (nv - 1);
+  k = 0; loop(nv, ps[k] = 0; k += 1;);
+  ai = 0;
+  loop(na,
+    t = 64 + alist[ai] * 8;
+    k = 0; loop(nv, ps[k] += sg(t + k) * tap(t + k); k += 1;);
+    ai += 1;
+  );
+  k = 0;
+  loop(nv,
+    // incoming waves from the other nodes, plus half the source pressure
+    sum = 0; m = 0;
+    loop(nv,
+      m != k ? (
+        x = tap(192 + m*8 + k) + 0.5 * ps[k];
+        inw[m] = x; sum += x;
+      );
+      m += 1;
+    );
+    // isotropic scattering, then the wall's EQ -> outgoing waves
+    eqn[k] > 0 ? eq_glide(k);
+    qe = eqc + k*8; qa1 = eqa[k];
+    qal = qe[0]; qcl = qe[1]; qg = qe[2]; qkb = qe[3]; qcb = qe[4];
+    qah = qe[5]; qch = qe[6]; qlv = qe[7];
+    sum *= sc2; pk = 0; m = 0;
+    loop(nv,
+      m != k ? (
+        j = k*8 + m;
+        y = qlv * (sum - inw[m]);
+        qcl > 0 ? (
+          st_l[j] += (y - st_l[j]) * qal;
+          y -= qcl * st_l[j];
+        );
+        qcb > 0 ? (
+          v1 = qa1 * (st_b1[j] + qg * (y - st_b2[j]));
+          v2 = st_b2[j] + qg * v1;
+          st_b1[j] = 2*v1 - st_b1[j];
+          st_b2[j] = 2*v2 - st_b2[j];
+          y -= qcb * qkb * v1;
+        );
+        qch > 0 ? (
+          st_h[j] += (y - st_h[j]) * qah;
+          y -= qch * (y - st_h[j]);
+        );
+        lb = (24 + j) * L;
+        lb[w] = y;
+        pk += y;
+      );
+      m += 1;
+    );
+    nb = (16 + k) * L;
+    nb[w] = pk * sc2;     // node pressure toward the listener
+    k += 1;
+  );
+  // nodes -> mics
+  k = 0;
+  loop(nv,
+    t = 256 + k*4;
+    o0 += sg(t) * tap(t);
+    o1 += sg(t + 1) * tap(t + 1);
+    nm == 4 ? (
+      o2 += sg(t + 2) * tap(t + 2);
+      o3 += sg(t + 3) * tap(t + 3);
+    );
+    k += 1;
+  );
+);
+
+w += 1; w >= L ? (w = 0;);
+spl0 = o0;
+spl1 = o1;
+spl2 = nm == 4 ? o2 : 0;
+spl3 = nm == 4 ? o3 : 0;
+ch = 4;
+loop(12, spl(ch) = 0; ch += 1;);
+
+@gfx 900 660
+pw = 300;
+sw = gfx_w - pw;
+px = sw + 12;
+cx = sw * 0.5;
+cy = gfx_h * 0.5;
+sc = min(sw, gfx_h) * 0.5 / view_cm;   // pixels per cm
+gdown = mouse_cap & 1;
+gclick = gdown && !(last_cap & 1);
+!gdown ? (ui_act = 0;);
+gchg = 0;
+
+// ---------------- stage: mouse ----------------
+gclick && mouse_x < sw ? (
+  gdrag = -100; ghit = 0;
+  gbest = 144; gs = 0;
+  loop(16,
+    slot_vis(gs) ? (
+      gd2 = sqr(cx + sxp[gs]*sc - mouse_x) + sqr(cy - syp[gs]*sc - mouse_y);
+      gd2 < gbest ? (gbest = gd2; gdrag = 100 + gs;);
+    );
+    gs += 1;
+  );
+  gdrag < 0 && room_on ? (
+    gbest = 100; gi = 0;
+    loop(nv,
+      gd2 = sqr(cx + V[gi]*sc - mouse_x) + sqr(cy - V[8+gi]*sc - mouse_y);
+      gd2 < gbest ? (gbest = gd2; gdrag = gi;);
+      gi += 1;
+    );
+  );
+  // a wall: open its EQ
+  gdrag < 0 && room_on ? (
+    gbest = 49; gi = 0;
+    loop(nv,
+      gb = (gi + 1) % nv;
+      gux = (V[gb] - V[gi]) * sc; guy = (V[8+gi] - V[8+gb]) * sc;
+      gx = mouse_x - (cx + V[gi]*sc); gy = mouse_y - (cy - V[8+gi]*sc);
+      gd2 = max(0, min(1, (gx*gux + gy*guy) / max(gux*gux + guy*guy, 0.001)));
+      gd2 = sqr(gx - gd2*gux) + sqr(gy - gd2*guy);
+      gd2 < gbest ? (gbest = gd2; wsel = gi + 1; ghit = 1;);
+      gi += 1;
+    );
+  );
+  // empty space: close the wall EQ if it's open, else move the selected source there
+  gdrag < 0 && !ghit ? (
+    room_on && wsel > 0 ? (wsel = 0;) : (slot_vis(sel) ? (gdrag = 100 + sel;););
+  );
+  gdrag >= 100 ? (sel = gdrag - 100; wsel = 0;);
+  gs = 0;
+  loop(16, gin[gs] = slot_vis(gs) && inside(V, nv, sxp[gs], syp[gs]); gs += 1;);
+);
+gdown && gdrag > -100 ? (
+  gmx = max(-4000, min(4000, floor((mouse_x - cx) / sc + 0.5)));
+  gmy = max(-4000, min(4000, floor((cy - mouse_y) / sc + 0.5)));
+  gdrag >= 100 ? (
+    gs = gdrag - 100;
+    !room_on || !gin[gs] || inside(V, nv, gmx, gmy) ? (
+      set_sx(gs, gmx); set_sy(gs, gmy); gchg = 1;
+    );
+  ) : (
+    gi = 0; loop(RSZ, GV[gi] = V[gi]; gi += 1;);
+    GV[gdrag] = gmx; GV[8 + gdrag] = gmy;
+    gok = convex_ok(GV, nv) && inside(GV, nv, 0, 0);
+    gs = 0;
+    loop(16, gin[gs] && !inside(GV, nv, sxp[gs], syp[gs]) ? (gok = 0;); gs += 1;);
+    gok ? (write_vertex_from(GV); gchg = 1;);
+  );
+);
+!gdown ? (gdrag = -100;);
+
+mouse_wheel != 0 && mouse_x < sw ? (
+  view_cm *= mouse_wheel > 0 ? 0.8 : 1.25;
+  view_cm = max(100, min(4000, view_cm));
+  mouse_wheel = 0;
+);
+
+// ---------------- stage: drawing ----------------
+gfx_set(0.08, 0.09, 0.11, 1);
+gfx_rect(0, 0, sw, gfx_h);
+gstep = view_cm <= 400 ? 50 : (view_cm <= 1200 ? 100 : 500);
+gn = floor(4000 / gstep);
+gi = -gn;
+gfx_set(0.18, 0.2, 0.24, 1);
+loop(2*gn + 1,
+  gx = cx + gi*gstep*sc; gy = cy - gi*gstep*sc;
+  gx >= 0 && gx < sw ? gfx_line(gx, 0, gx, gfx_h);
+  gfx_line(0, gy, sw - 1, gy);
+  gi += 1;
+);
+gfx_set(0.3, 0.33, 0.38, 1);
+gfx_line(cx, 0, cx, gfx_h);
+gfx_line(0, cy, sw - 1, cy);
+gfx_set(0.25, 0.5, 0.35, 1);
+gfx_circle(cx, cy, ref_cm * sc, 0, 1);
+
+// room (wsel = wall with its EQ open, 1 to nv; 0 = none)
+wsel > nv ? (wsel = 0;);
+room_on ? (
+  gi = 0;
+  loop(nv,
+    gb = (gi + 1) % nv;
+    gx = cx + V[gi]*sc; gy = cy - V[8+gi]*sc;
+    gux = cx + V[gb]*sc - gx; guy = cy - V[8+gb]*sc - gy;
+    gd2 = max(sqrt(gux*gux + guy*guy), 0.001);
+    gnx = -guy / gd2; gny = gux / gd2;                 // outward on screen
+    gi + 1 == wsel ? (
+      gfx_set(1, 1, 1, 1);
+      gfx_line(gx + gnx, gy + gny, gx + gux + gnx, gy + guy + gny, 1);
+      gfx_line(gx - gnx, gy - gny, gx + gux - gnx, gy + guy - gny, 1);
+    ) : gfx_set(0.85, 0.75, 0.4, 1);
+    gfx_line(gx, gy, gx + gux, gy + guy, 1);
+    sprintf(#gl, "%d", gi + 1);
+    gfx_x = gx + gux*0.5 + gnx*13 - 4; gfx_y = gy + guy*0.5 + gny*13 - 4;
+    gfx_drawstr(#gl);
+    gfx_set(1, 0.85, 0.3, 1);
+    gfx_circle(cx + nx[gi]*sc, cy - ny[gi]*sc, 3, 1, 1);
+    gi == gdrag ? gfx_set(1, 0.4, 0.4, 1) : gfx_set(1, 1, 1, 1);
+    gfx_rect(cx + V[gi]*sc - 4, cy - V[8+gi]*sc - 4, 9, 9);
+    gi += 1;
+  );
+);
+
+// listener and mics
+gfx_set(0.8, 0.8, 0.85, 1);
+mic_mode ? (
+  gi = 0;
+  loop(4,
+    gx = cx + mx[gi]*sc; gy = cy - my[gi]*sc;
+    gfx_circle(gx, gy, 3, 1, 1);
+    gfx_line(gx, gy, gx + fxv[gi]*10, gy - fyv[gi]*10, 1);
+    gi += 1;
+  );
+  gfx_triangle(cx - 4, cy - 2, cx + 4, cy - 2, cx, cy - 10);
+) : (
+  ghr = max(4, mic_cm * 0.5 * sc);
+  gfx_circle(cx, cy, ghr, 0, 1);
+  gfx_triangle(cx - ghr*0.4, cy - ghr, cx + ghr*0.4, cy - ghr, cx, cy - ghr - 6);
+  gfx_circle(cx + mx[0]*sc, cy, 2, 1, 1);
+  gfx_circle(cx + mx[1]*sc, cy, 2, 1, 1);
+);
+
+// sources
+gp = 0;
+loop(8,
+  gs = gp * 2;
+  pmode[gp] == 1 ? (
+    gx = cx + sxp[gs]*sc; gy = cy - syp[gs]*sc;
+    gfx_set(0.6, 0.6, 0.6, 1);
+    gfx_line(cx + ex[gs]*sc, cy - ey[gs]*sc, cx + ex[gs+1]*sc, cy - ey[gs+1]*sc, 1);
+    smu[gs] ? gfx_set(0.4, 0.4, 0.4, 1) : pcol(gp, 1);
+    gfx_circle(cx + ex[gs]*sc, cy - ey[gs]*sc, 3, 1, 1);
+    gfx_circle(cx + ex[gs+1]*sc, cy - ey[gs+1]*sc, 3, 1, 1);
+    gfx_circle(gx, gy, 6, 1, 1);
+    sel == gs ? (gfx_set(1, 1, 1, 1); gfx_circle(gx, gy, 9, 0, 1););
+    gfx_set(1, 1, 1, 1);
+    gfx_x = gx + 9; gfx_y = gy - 14;
+    sprintf(#gl, "%d/%d", gs + 1, gs + 2);
+    gfx_drawstr(#gl);
+  ) : (
+    pmode[gp] == 2 ? (
+      gi = 0;
+      loop(2,
+        gx = cx + sxp[gs+gi]*sc; gy = cy - syp[gs+gi]*sc;
+        smu[gs+gi] ? gfx_set(0.4, 0.4, 0.4, 1) : pcol(gp, 1);
+        gfx_circle(gx, gy, 6, 1, 1);
+        sel == gs + gi ? (gfx_set(1, 1, 1, 1); gfx_circle(gx, gy, 9, 0, 1););
+        gfx_set(1, 1, 1, 1);
+        gfx_x = gx + 9; gfx_y = gy - 14;
+        sprintf(#gl, "%d", gs + gi + 1);
+        gfx_drawstr(#gl);
+        gi += 1;
+      );
+    );
+  );
+  gp += 1;
+);
+
+gfx_set(0.9, 0.9, 0.9, 1);
+gfx_x = 6; gfx_y = 6;
+sprintf(#gl, "View +/-%d cm   c = %.1f m/s   %d sources", view_cm, spd, na);
+gfx_drawstr(#gl);
+room_on ? (
+  gfx_set(0.6, 0.6, 0.65, 1);
+  gfx_x = 6; gfx_y = gfx_h - 16;
+  gfx_drawstr(wsel > 0 ? "Click empty space to go back to the sources" : "Click a wall to open its EQ");
+);
+
+// ---------------- panel ----------------
+gfx_set(0.12, 0.13, 0.16, 1);
+gfx_rect(sw, 0, pw, gfx_h);
+gfx_set(0.3, 0.33, 0.38, 1);
+gfx_line(sw, 0, sw, gfx_h);
+ry = 6;
+
+room_on && wsel > 0 ? (
+
+ui_header("WALL EQ (reflections only, cut only)");
+gbx = px + 105; gbw = pw - 120;
+ui_label("Wall");
+gclick && ui_hit(gbx, gbw) ? (
+  wsel = (wsel - 1 + (mouse_x < gbx + gbw * 0.5 ? nv - 1 : 1)) % nv + 1;
+);
+gfx_set(0.24, 0.27, 0.32, 1);
+gfx_rect(gbx, ry, gbw, 16);
+gfx_set(1, 1, 1, 1);
+gfx_x = gbx + 6; gfx_y = ry + 2;
+sprintf(#gl, "<   %d of %d   >", wsel, nv);
+gfx_drawstr(#gl);
+ry += 20;
+
+// curve: 20 Hz to 20 kHz, 0 to -36 dB
+gbw = pw - 27; gbh = 72;
+gfx_set(0.08, 0.09, 0.11, 1);
+gfx_rect(px, ry, gbw, gbh);
+gfx_set(0.2, 0.22, 0.26, 1);
+gi = 1;
+loop(2, gy = ry + 2 + gi*(gbh - 4)/3; gfx_line(px, gy, px + gbw - 1, gy); gi += 1;);
+gi = 1;
+loop(2, gx = px + log10(5 * 10^gi) / 3 * gbw; gfx_line(gx, ry, gx, ry + gbh - 1); gi += 1;);
+gfx_set(0.5, 0.5, 0.55, 1);
+gfx_x = px + log10(5) / 3 * gbw + 3; gfx_y = ry + gbh - 10; gfx_drawstr("100");
+gfx_x = px + log10(50) / 3 * gbw + 3; gfx_y = ry + gbh - 10; gfx_drawstr("1k");
+gfx_x = px + log10(500) / 3 * gbw + 3; gfx_y = ry + gbh - 10; gfx_drawstr("10k");
+gfx_x = px + 3; gfx_y = ry + (gbh - 4)/3 - 8; gfx_drawstr("-12");
+gfx_x = px + 3; gfx_y = ry + 2*(gbh - 4)/3 - 8; gfx_drawstr("-24");
+gfx_set(0.4, 0.65, 0.95, 1);
+gi = 0;
+loop(floor(gbw / 3) + 1,
+  gd2 = eq_db(wsel - 1, 20 * 1000 ^ (gi * 3 / gbw));
+  gy = ry + 2 - max(-36, min(0, gd2)) / 36 * (gbh - 4);
+  gi > 0 ? gfx_line(px + gi*3 - 3, gpy, px + gi*3, gy, 1);
+  gpy = gy;
+  gi += 1;
+);
+ry += gbh + 6;
+
+ge = (wsel - 1) * 8; gpv = V + 16 + ge;
+gv_ = ui_freq(50, "Low shelf", gpv[0], 20, 2000);
+gv_ != gpv[0] ? (set_eq(ge, gv_); gchg = 1;);
+gv_ = ui_num(51, "Low cut", gpv[1], -36, 0, 0.1, "%.1f dB");
+gv_ != gpv[1] ? (set_eq(ge + 1, gv_); gchg = 1;);
+gv_ = ui_freq(52, "Bell", gpv[2], 50, 16000);
+gv_ != gpv[2] ? (set_eq(ge + 2, gv_); gchg = 1;);
+gv_ = ui_num(53, "Bell cut", gpv[3], -36, 0, 0.1, "%.1f dB");
+gv_ != gpv[3] ? (set_eq(ge + 3, gv_); gchg = 1;);
+gv_ = ui_num(54, "Bell width", gpv[4], 0.1, 4, 0.05, "%.2f octaves");
+gv_ != gpv[4] ? (set_eq(ge + 4, gv_); gchg = 1;);
+gv_ = ui_freq(55, "High shelf", gpv[5], 500, 20000);
+gv_ != gpv[5] ? (set_eq(ge + 5, gv_); gchg = 1;);
+gv_ = ui_num(56, "High cut", gpv[6], -36, 0, 0.1, "%.1f dB");
+gv_ != gpv[6] ? (set_eq(ge + 6, gv_); gchg = 1;);
+gv_ = ui_num(57, "Level", gpv[7], -36, 0, 0.1, gpv[7] <= -35.95 ? "Off" : "%.1f dB");
+gv_ != gpv[7] ? (set_eq(ge + 7, gv_); gchg = 1;);
+ui_btn(px + 105, 118, "Copy to all") ? (
+  gi = 0;
+  loop(64, set_eq(gi, gpv[gi % 8]); gi += 1;);
+  gchg = 1;
+);
+ui_btn(px + 229, 56, "Flat") ? (
+  set_eq(ge + 1, 0); set_eq(ge + 3, 0); set_eq(ge + 6, 0); set_eq(ge + 7, 0);
+  gchg = 1;
+);
+ry += 20;
+
+) : (
+
+ui_header("SOURCE");
+// source selector: click left half for previous, right half for next
+gbx = px + 105; gbw = pw - 120;
+ui_label("Channel");
+gclick && ui_hit(gbx, gbw) ? (
+  gdir = mouse_x < gbx + gbw * 0.5 ? -1 : 1;
+  gi = 0;
+  loop(16,
+    gi == 0 ? (
+      sel = (sel + gdir + 16) % 16;
+      (pmode[sel >> 1] != 1 || !(sel & 1)) ? (gi = 1;);
+    );
+  );
+);
+gfx_set(0.24, 0.27, 0.32, 1);
+gfx_rect(gbx, ry, gbw, 16);
+gfx_set(1, 1, 1, 1);
+gfx_x = gbx + 6; gfx_y = ry + 2;
+gp = sel >> 1;
+pmode[gp] == 1 ? sprintf(#gl, "<   %d/%d stereo   >", gp*2 + 1, gp*2 + 2)
+               : sprintf(#gl, "<   %d %s   >", sel + 1, pmode[gp] == 2 ? "mono" : "(pair off)");
+gfx_drawstr(#gl);
+ry += 20;
+
+gv_ = ui_enum(1, "Pair mode", pmode[gp], 3, "Off", "Stereo", "Dual mono");
+gv_ != pmode[gp] ? (set_pm(gp, gv_); gv_ == 1 ? (sel = gp * 2;); gchg = 1;);
+pmode[gp] == 1 ? (
+  gv_ = ui_num(2, "Width", pwid[gp], 0, 1000, 1, "%.0f cm");
+  gv_ != pwid[gp] ? (set_pw(gp, gv_); gchg = 1;);
+);
+gv_ = ui_num(3, "X", sxp[sel], -4000, 4000, 1, "%.0f cm");
+gv_ != sxp[sel] ? (set_sx(sel, gv_); gchg = 1;);
+gv_ = ui_num(4, "Y", syp[sel], -4000, 4000, 1, "%.0f cm");
+gv_ != syp[sel] ? (set_sy(sel, gv_); gchg = 1;);
+gv_ = ui_num(5, "Level", slv[sel], -60, 12, 0.1, "%.1f dB");
+gv_ != slv[sel] ? (set_lv(sel, gv_); gchg = 1;);
+gv_ = ui_enum(6, "Mute", smu[sel], 2, "On", "Muted", "");
+gv_ != smu[sel] ? (set_mu(sel, gv_); gchg = 1;);
+
+);
+
+ui_header("LISTENER");
+gv_ = ui_enum(10, "Mic array", slider1, 2, "Ears (2 mics)", "Quad (4 mics)", "");
+gv_ != slider1 ? (slider1 = gv_; slider_automate(slider1); gchg = 1;);
+gv_ = ui_num(11, "Mic spacing", slider2, 0, 300, 0.1, "%.1f cm");
+gv_ != slider2 ? (slider2 = gv_; slider_automate(slider2); gchg = 1;);
+gv_ = ui_num(12, "Directivity", slider3, 0, 1, 0.01, "%.2f");
+gv_ != slider3 ? (slider3 = gv_; slider_automate(slider3); gchg = 1;);
+gv_ = ui_num(13, "Air temp", slider8, -20, 40, 0.1, "%.1f C");
+gv_ != slider8 ? (slider8 = gv_; slider_automate(slider8); gchg = 1;);
+
+ui_header("DISTANCE");
+gv_ = ui_enum(20, "Distance gain", slider4, 2, "Off", "On", "");
+gv_ != slider4 ? (slider4 = gv_; slider_automate(slider4); gchg = 1;);
+gv_ = ui_num(21, "Rolloff", slider5, 0, 12, 0.1, "%.1f dB/doubling");
+gv_ != slider5 ? (slider5 = gv_; slider_automate(slider5); gchg = 1;);
+gv_ = ui_num(22, "Reference", slider6, 10, 1000, 1, "%.0f cm");
+gv_ != slider6 ? (slider6 = gv_; slider_automate(slider6); gchg = 1;);
+gv_ = ui_enum(23, "Delay mode", slider7, 2, "Relative to reference", "Absolute", "");
+gv_ != slider7 ? (slider7 = gv_; slider_automate(slider7); gchg = 1;);
+gv_ = ui_num(24, "Move fade", slider9, 1, 100, 1, "%.0f ms");
+gv_ != slider9 ? (slider9 = gv_; slider_automate(slider9); gchg = 1;);
+
+ui_header("ROOM");
+gv_ = ui_enum(30, "Room", slider11, 2, "Off", "On", "");
+gv_ != slider11 ? (slider11 = gv_; slider_automate(slider11); gchg = 1;);
+gv_ = ui_num(31, "Corners", nv, 3, 8, 1, "%.0f");
+gv_ != nv ? (
+  gi = 0; loop(RSZ, GV[gi] = V[gi]; gi += 1;);
+  gn = nv;
+  while (gn < gv_) ( gn = add_vertex(GV, gn); );
+  gn_try = gn;
+  while (gn > gv_ && (gn_try = remove_vertex(GV, gn)) < gn) ( gn = gn_try; );
+  gn != nv ? (
+    write_vertex_from(GV);
+    write_eq_from(GV);
+    slider12 = gn; slider_automate(slider12);
+    gi = 0; loop(RSZ, V[gi] = GV[gi]; gi += 1;);
+    nv = gn;
+    reset_room();
+    gchg = 1;
+  );
+);
+
+ui_header("OUTPUT");
+gv_ = ui_num(40, "Direct level", slider15, -60, 12, 0.1, "%.1f dB");
+gv_ != slider15 ? (slider15 = gv_; slider_automate(slider15); gchg = 1;);
+gv_ = ui_num(41, "Room level", slider16, -60, 12, 0.1, "%.1f dB");
+gv_ != slider16 ? (slider16 = gv_; slider_automate(slider16); gchg = 1;);
+gv_ = ui_num(42, "Trim", slider10, -24, 24, 0.1, "%.1f dB");
+gv_ != slider10 ? (slider10 = gv_; slider_automate(slider10); gchg = 1;);
+
+// selected source readout
+ry += 6;
+gfx_set(0.7, 0.7, 0.75, 1);
+gi = 0;
+!(room_on && wsel > 0) && slot_vis(sel) ? (
+  loop(nm,
+    gt = sel * 4 + gi;
+    gfx_x = px; gfx_y = ry;
+    sprintf(#gl, "Mic %d: %.0f cm  %.2f ms  %.1f dB", gi + 1, t_r[gt], t_dt[gt] / srate * 1000,
+      20 * log10(max(abs(t_gt[gt]), 0.000001)));
+    gfx_drawstr(#gl);
+    ry += gfx_texth + 2;
+    gi += 1;
+  );
+);
+
+gchg ? (read_params(); update_geom(););
+last_cap = mouse_cap;
+mouse_wheel = 0;
